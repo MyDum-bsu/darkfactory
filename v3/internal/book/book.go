@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
+	"io"
 	"maps"
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -321,12 +322,14 @@ func (x *Tx) Put(value any) {
 }
 
 var (
+	beforeOpenSQLite            func(path string)
 	beforeOpenExistingSQLite    func(path string)
 	afterOpenExistingSQLiteOpen func(path string)
 	beforeCloseDeferredBookFD   func(id fileIdentity)
 	inspectSQLiteConnMainFD     = defaultInspectSQLiteConnMainFD
 	inspectSQLiteConnReadOnly   = defaultInspectSQLiteConnReadOnly
 	fstatBookFD                 = unix.Fstat
+	readProcLocks               = func() ([]byte, error) { return os.ReadFile("/proc/locks") }
 	openBookSQLite              = func(uri string) (*sql.DB, error) { return sql.Open("sqlite", uri) }
 )
 
@@ -377,26 +380,38 @@ func (h *pinnedBookHandle) retire() {
 	}
 }
 
-// maxUnknownDeferredBookFDs bounds descriptors whose inode identity could not
-// be determined via Fstat and therefore cannot be closed without risking a
-// process-wide POSIX lock drop. Once the cap is reached, new opens fail closed
-// instead of accumulating unbounded descriptors.
-const maxUnknownDeferredBookFDs = 16
+// maxUnknownDeferredBookFDs bounds descriptors and closers whose inode
+// identity could not be determined and therefore cannot be closed without
+// risking a process-wide POSIX lock drop. Once the cap is reached, new opens
+// fail closed instead of accumulating unbounded descriptors.
+const (
+	maxUnknownDeferredBookFDs  = 16
+	maxDeferredBookFDsPerInode = 16
+	maxTotalDeferredBookFDs    = 256
+)
+
+var errBookOpenSlotBusy = errors.New("book open slot busy")
 
 var bookFDState = struct {
-	mu              sync.Mutex
-	cond            *sync.Cond
-	active          map[fileIdentity]int
-	deferred        map[fileIdentity][]*os.File
-	pins            map[fileIdentity]*reusableBookPin
-	opening         map[fileIdentity]bool
-	unknownDeferred []*os.File
-	unknownInFlight int
+	mu                     sync.Mutex
+	cond                   *sync.Cond
+	active                 map[fileIdentity]int
+	deferred               map[fileIdentity][]*os.File
+	deferredClosers        map[fileIdentity][]io.Closer
+	deferredInFlight       map[fileIdentity]int
+	totalInFlight          int
+	pins                   map[fileIdentity]*reusableBookPin
+	opening                map[fileIdentity]bool
+	unknownDeferred        []*os.File
+	unknownDeferredClosers []io.Closer
+	unknownInFlight        int
 }{
-	active:   make(map[fileIdentity]int),
-	deferred: make(map[fileIdentity][]*os.File),
-	pins:     make(map[fileIdentity]*reusableBookPin),
-	opening:  make(map[fileIdentity]bool),
+	active:           make(map[fileIdentity]int),
+	deferred:         make(map[fileIdentity][]*os.File),
+	deferredClosers:  make(map[fileIdentity][]io.Closer),
+	deferredInFlight: make(map[fileIdentity]int),
+	pins:             make(map[fileIdentity]*reusableBookPin),
+	opening:          make(map[fileIdentity]bool),
 }
 
 func fileIdentityLockKey(id fileIdentity) string {
@@ -404,7 +419,7 @@ func fileIdentityLockKey(id fileIdentity) string {
 }
 
 func readProcessPOSIXLockKeys() (map[string]bool, bool) {
-	raw, err := os.ReadFile("/proc/locks")
+	raw, err := readProcLocks()
 	if err != nil {
 		return nil, false
 	}
@@ -443,12 +458,13 @@ func acquireBookFDRef(id fileIdentity) {
 	bookFDState.mu.Unlock()
 }
 
-// canDrainUnknownBookFDsLocked reports whether an FD whose inode identity
-// could not be determined via Fstat can be closed without risking releasing a
-// process-wide POSIX fcntl(F_SETLK) lock. Since its identity is unknown, defer
-// the close until no Book handle, opening, pin borrow, or POSIX lock remains.
+// canDrainUnknownBookFDsLocked reports whether FDs/closers whose inode
+// identity could not be determined can be closed without risking releasing a
+// process-wide POSIX fcntl(F_SETLK) lock. Since their identity is unknown,
+// defer closing until no Book handle, opening, pin borrow, or POSIX lock
+// remains (and /proc/locks is readable).
 func canDrainUnknownBookFDsLocked() bool {
-	if len(bookFDState.unknownDeferred) == 0 {
+	if len(bookFDState.unknownDeferred) == 0 && len(bookFDState.unknownDeferredClosers) == 0 {
 		return false
 	}
 	if len(bookFDState.active) > 0 || len(bookFDState.opening) > 0 {
@@ -472,46 +488,134 @@ func drainUnknownBookFDsLocked() {
 	}
 	files := bookFDState.unknownDeferred
 	bookFDState.unknownDeferred = nil
+	closers := bookFDState.unknownDeferredClosers
+	bookFDState.unknownDeferredClosers = nil
 	for _, f := range files {
 		_ = f.Close()
 	}
+	for _, c := range closers {
+		_ = c.Close()
+	}
+	if len(files) > 0 || len(closers) > 0 {
+		bookFDState.cond.Broadcast()
+	}
 }
 
-// reserveUnknownBookFDSlotLocked attempts to drain parked unknown-identity
-// FDs before reserving one in-flight open slot. Counting both parked and
-// in-flight opens ensures concurrent callers cannot overshoot
-// maxUnknownDeferredBookFDs, and reaching the cap fails closed before
-// os.OpenFile is called.
-func reserveUnknownBookFDSlotLocked() error {
-	drainUnknownBookFDsLocked()
-	if len(bookFDState.unknownDeferred)+bookFDState.unknownInFlight >= maxUnknownDeferredBookFDs {
+func totalParkedBookResourcesLocked() int {
+	total := len(bookFDState.unknownDeferred) + len(bookFDState.unknownDeferredClosers)
+	for _, files := range bookFDState.deferred {
+		total += len(files)
+	}
+	for _, closers := range bookFDState.deferredClosers {
+		total += len(closers)
+	}
+	return total
+}
+
+// tryReserveBookOpenSlotLocked verifies that neither unknown-identity nor
+// known-inode nor total deferred resource limits have been reached before
+// opening a descriptor or SQLite connection. When parked resources already hit
+// any cap it fails closed immediately; when only concurrent in-flight opens
+// saturate the budget it returns errBookOpenSlotBusy so the caller can wait.
+func tryReserveBookOpenSlotLocked(id fileIdentity) error {
+	unknownParked := len(bookFDState.unknownDeferred) + len(bookFDState.unknownDeferredClosers)
+	inodeParked := len(bookFDState.deferred[id]) + len(bookFDState.deferredClosers[id])
+	totalParked := totalParkedBookResourcesLocked()
+	if unknownParked >= maxUnknownDeferredBookFDs ||
+		inodeParked >= maxDeferredBookFDsPerInode ||
+		totalParked >= maxTotalDeferredBookFDs {
 		return errors.New("unsafe database")
 	}
+	if unknownParked+bookFDState.unknownInFlight >= maxUnknownDeferredBookFDs ||
+		inodeParked+bookFDState.deferredInFlight[id] >= maxDeferredBookFDsPerInode ||
+		totalParked+bookFDState.totalInFlight >= maxTotalDeferredBookFDs {
+		return errBookOpenSlotBusy
+	}
 	bookFDState.unknownInFlight++
+	bookFDState.deferredInFlight[id]++
+	bookFDState.totalInFlight++
 	return nil
 }
 
-func releaseUnknownBookFDSlotLocked() {
+func releaseBookOpenSlotLocked(id fileIdentity) {
 	if bookFDState.unknownInFlight > 0 {
 		bookFDState.unknownInFlight--
 	}
+	if n := bookFDState.deferredInFlight[id]; n > 1 {
+		bookFDState.deferredInFlight[id] = n - 1
+	} else {
+		delete(bookFDState.deferredInFlight, id)
+	}
+	if bookFDState.totalInFlight > 0 {
+		bookFDState.totalInFlight--
+	}
+	bookFDState.cond.Broadcast()
 }
 
-func acquireUnknownBookFDSlot() error {
+func releaseBookOpenSlot(id fileIdentity) {
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(id)
+	bookFDState.mu.Unlock()
+}
+
+func acquireBookOpenSlot(id fileIdentity) error {
 	bookFDState.mu.Lock()
 	defer bookFDState.mu.Unlock()
-	return reserveUnknownBookFDSlotLocked()
+	for {
+		drainAndCloseDeferredBookFDsLocked(id)
+		drainAllDeferredBookFDsLocked(&id)
+		drainUnknownBookFDsLocked()
+		err := tryReserveBookOpenSlotLocked(id)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, errBookOpenSlotBusy) {
+			bookFDState.cond.Wait()
+			continue
+		}
+		return err
+	}
 }
 
-// retireUnknownBookFD parks file (whose inode identity could not be
-// determined) and transfers its reserved in-flight slot into unknownDeferred.
-func retireUnknownBookFD(file *os.File) {
+// retireUnknownBookFDWithSlot parks file (whose inode identity could not be
+// determined) and atomically transfers its reserved open slot into
+// unknownDeferred.
+func retireUnknownBookFDWithSlot(file *os.File, slotID fileIdentity) {
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(slotID)
+	if file != nil {
+		bookFDState.unknownDeferred = append(bookFDState.unknownDeferred, file)
+	}
+	drainUnknownBookFDsLocked()
+	bookFDState.mu.Unlock()
+}
+
+func retireUnknownBookFDDirect(file *os.File) {
 	if file == nil {
 		return
 	}
 	bookFDState.mu.Lock()
-	releaseUnknownBookFDSlotLocked()
 	bookFDState.unknownDeferred = append(bookFDState.unknownDeferred, file)
+	drainUnknownBookFDsLocked()
+	bookFDState.mu.Unlock()
+}
+
+func retireUnknownBookCloserWithSlot(c io.Closer, slotID fileIdentity) {
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(slotID)
+	if c != nil {
+		bookFDState.unknownDeferredClosers = append(bookFDState.unknownDeferredClosers, c)
+	}
+	drainUnknownBookFDsLocked()
+	bookFDState.mu.Unlock()
+}
+
+func retireUnknownBookCloser(c io.Closer) {
+	if c == nil {
+		return
+	}
+	bookFDState.mu.Lock()
+	bookFDState.unknownDeferredClosers = append(bookFDState.unknownDeferredClosers, c)
 	drainUnknownBookFDsLocked()
 	bookFDState.mu.Unlock()
 }
@@ -523,7 +627,7 @@ func canDrainBookIDLocked(id fileIdentity) bool {
 	if pin := bookFDState.pins[id]; pin != nil && pin.borrows > 0 {
 		return false
 	}
-	if len(bookFDState.deferred[id]) == 0 {
+	if len(bookFDState.deferred[id]) == 0 && len(bookFDState.deferredClosers[id]) == 0 {
 		return false
 	}
 	if !sqlite.OFDLockingEnabled() && bookFDState.active[id] > 0 {
@@ -532,11 +636,11 @@ func canDrainBookIDLocked(id fileIdentity) bool {
 	return true
 }
 
-// closeBookFDsLocked closes files while bookFDState.mu is held so no
-// concurrent same-inode Open/OpenExisting can register and acquire SQLite
-// POSIX locks before the kernel finishes closing these descriptors.
-func closeBookFDsLocked(id fileIdentity, files []*os.File) {
-	if len(files) == 0 {
+// closeBookResourcesLocked closes files and closers while bookFDState.mu is
+// held so no concurrent same-inode Open/OpenExisting can register and acquire
+// SQLite POSIX locks before the kernel finishes closing these descriptors.
+func closeBookResourcesLocked(id fileIdentity, files []*os.File, closers []io.Closer) {
+	if len(files) == 0 && len(closers) == 0 {
 		return
 	}
 	if hook := beforeCloseDeferredBookFD; hook != nil {
@@ -545,43 +649,70 @@ func closeBookFDsLocked(id fileIdentity, files []*os.File) {
 	for _, f := range files {
 		_ = f.Close()
 	}
+	for _, c := range closers {
+		_ = c.Close()
+	}
 }
 
 func drainAndCloseDeferredBookFDsLocked(id fileIdentity) {
 	if !canDrainBookIDLocked(id) {
 		return
 	}
-	if held, _ := processHoldsPOSIXLock(id); held {
+	if held, known := processHoldsPOSIXLock(id); !known || held {
 		return
 	}
 	files := bookFDState.deferred[id]
+	closers := bookFDState.deferredClosers[id]
 	delete(bookFDState.deferred, id)
+	delete(bookFDState.deferredClosers, id)
 	delete(bookFDState.pins, id)
-	closeBookFDsLocked(id, files)
+	closeBookResourcesLocked(id, files, closers)
+	bookFDState.cond.Broadcast()
 }
 
 func drainAllDeferredBookFDsLocked(skipID *fileIdentity) {
 	var candidates []fileIdentity
-	for otherID := range bookFDState.deferred {
+	seen := make(map[fileIdentity]struct{})
+	collect := func(otherID fileIdentity) {
 		if skipID != nil && otherID == *skipID {
-			continue
+			return
 		}
+		if _, ok := seen[otherID]; ok {
+			return
+		}
+		seen[otherID] = struct{}{}
 		if canDrainBookIDLocked(otherID) {
 			candidates = append(candidates, otherID)
 		}
 	}
+	for otherID := range bookFDState.deferred {
+		collect(otherID)
+	}
+	for otherID := range bookFDState.deferredClosers {
+		collect(otherID)
+	}
 	if len(candidates) == 0 {
 		return
 	}
-	locks, _ := readProcessPOSIXLockKeys()
+	locks, ok := readProcessPOSIXLockKeys()
+	if !ok {
+		return
+	}
+	drained := false
 	for _, cid := range candidates {
 		if locks[fileIdentityLockKey(cid)] {
 			continue
 		}
 		files := bookFDState.deferred[cid]
+		closers := bookFDState.deferredClosers[cid]
 		delete(bookFDState.deferred, cid)
+		delete(bookFDState.deferredClosers, cid)
 		delete(bookFDState.pins, cid)
-		closeBookFDsLocked(cid, files)
+		closeBookResourcesLocked(cid, files, closers)
+		drained = true
+	}
+	if drained {
+		bookFDState.cond.Broadcast()
 	}
 }
 
@@ -614,15 +745,10 @@ func retirePinnedBookFileLocked(f *os.File, id fileIdentity, allowPromote bool) 
 		return
 	}
 	ofd := sqlite.OFDLockingEnabled()
-	heldPOSIX, _ := processHoldsPOSIXLock(id)
-	canCloseNow := false
-	if ofd {
-		canCloseNow = !heldPOSIX
-	} else {
-		canCloseNow = bookFDState.active[id] == 0 && !heldPOSIX
-	}
+	heldPOSIX, knownPOSIX := processHoldsPOSIXLock(id)
+	canCloseNow := knownPOSIX && !heldPOSIX && (ofd || bookFDState.active[id] == 0)
 	if canCloseNow {
-		closeBookFDsLocked(id, []*os.File{f})
+		closeBookResourcesLocked(id, []*os.File{f}, nil)
 	} else {
 		if allowPromote && bookFDState.pins[id] == nil {
 			fd := int(f.Fd())
@@ -648,6 +774,38 @@ func retirePinnedBookFileLocked(f *os.File, id fileIdentity, allowPromote bool) 
 	drainUnknownBookFDsLocked()
 }
 
+func retireBookCloserLocked(c io.Closer, id fileIdentity) {
+	if c == nil {
+		return
+	}
+	ofd := sqlite.OFDLockingEnabled()
+	heldPOSIX, knownPOSIX := processHoldsPOSIXLock(id)
+	canCloseNow := knownPOSIX && !heldPOSIX && (ofd || bookFDState.active[id] == 0)
+	if canCloseNow {
+		closeBookResourcesLocked(id, nil, []io.Closer{c})
+	} else {
+		bookFDState.deferredClosers[id] = append(bookFDState.deferredClosers[id], c)
+	}
+	drainAllDeferredBookFDsLocked(&id)
+	drainUnknownBookFDsLocked()
+}
+
+func retireBookCloser(c io.Closer, id fileIdentity) {
+	if c == nil {
+		return
+	}
+	bookFDState.mu.Lock()
+	retireBookCloserLocked(c, id)
+	bookFDState.mu.Unlock()
+}
+
+func retireBookCloserWithSlot(c io.Closer, id, slotID fileIdentity) {
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(slotID)
+	retireBookCloserLocked(c, id)
+	bookFDState.mu.Unlock()
+}
+
 // retirePinnedBookFile closes f immediately while holding bookFDState.mu when
 // doing so cannot drop any POSIX fcntl(F_SETLK) lock held by this process on
 // id. Otherwise f is parked until active Book handles and POSIX locks on id
@@ -662,16 +820,21 @@ func retirePinnedBookFile(f *os.File, id fileIdentity) {
 	bookFDState.mu.Unlock()
 }
 
+func retirePinnedBookFileWithSlot(f *os.File, id, slotID fileIdentity, allowPromote bool) {
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(slotID)
+	retirePinnedBookFileLocked(f, id, allowPromote)
+	bookFDState.mu.Unlock()
+}
+
 func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdentity) (*pinnedBookHandle, error) {
-	if err := acquireUnknownBookFDSlot(); err != nil {
+	if err := acquireBookOpenSlot(lstatID); err != nil {
 		return nil, err
 	}
 	slotTransferred := false
 	defer func() {
 		if !slotTransferred {
-			bookFDState.mu.Lock()
-			releaseUnknownBookFDSlotLocked()
-			bookFDState.mu.Unlock()
+			releaseBookOpenSlot(lstatID)
 		}
 	}()
 	file, err := os.OpenFile(abs, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -689,12 +852,13 @@ func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIde
 		// any Book handle or POSIX lock exists, or close(2) could drop the
 		// process-wide POSIX lock on that inode.
 		slotTransferred = true
-		retireUnknownBookFD(file)
+		retireUnknownBookFDWithSlot(file, lstatID)
 		return nil, errors.New("unsafe database")
 	}
 	fileID := fileIdentity{dev: uint64(fst.Dev), ino: uint64(fst.Ino)}
 	failWithFile := func(retErr error) (*pinnedBookHandle, error) {
-		retirePinnedBookFile(file, fileID)
+		slotTransferred = true
+		retirePinnedBookFileWithSlot(file, fileID, lstatID, false)
 		return nil, retErr
 	}
 	if fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Mode&0o7777 != 0o600 {
@@ -718,28 +882,21 @@ func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIde
 	}, nil
 }
 
+// openAndInstallSharedBookPin runs after acquirePinnedBookFile has already
+// reserved an open slot for lstatID and set bookFDState.opening[lstatID]=true.
 func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fileIdentity, euid uint32) (*pinnedBookHandle, error) {
-	if err := acquireUnknownBookFDSlot(); err != nil {
-		bookFDState.mu.Lock()
-		delete(bookFDState.opening, lstatID)
-		drainAndCloseDeferredBookFDsLocked(lstatID)
-		drainUnknownBookFDsLocked()
-		bookFDState.cond.Broadcast()
-		bookFDState.mu.Unlock()
-		return nil, err
-	}
 	slotTransferred := false
 	defer func() {
 		if !slotTransferred {
-			bookFDState.mu.Lock()
-			releaseUnknownBookFDSlotLocked()
-			bookFDState.mu.Unlock()
+			releaseBookOpenSlot(lstatID)
 		}
 	}()
 	file, err := os.OpenFile(abs, os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		bookFDState.mu.Lock()
 		delete(bookFDState.opening, lstatID)
+		releaseBookOpenSlotLocked(lstatID)
+		slotTransferred = true
 		drainAndCloseDeferredBookFDsLocked(lstatID)
 		drainUnknownBookFDsLocked()
 		bookFDState.cond.Broadcast()
@@ -754,7 +911,7 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 	if err := fstatBookFD(fd, &fst); err != nil {
 		bookFDState.mu.Lock()
 		delete(bookFDState.opening, lstatID)
-		releaseUnknownBookFDSlotLocked()
+		releaseBookOpenSlotLocked(lstatID)
 		bookFDState.unknownDeferred = append(bookFDState.unknownDeferred, file)
 		slotTransferred = true
 		drainAndCloseDeferredBookFDsLocked(lstatID)
@@ -776,6 +933,8 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 	if !validForPin || fst.Size <= 0 || (wantFile != nil && fileID != *wantFile) {
 		bookFDState.mu.Lock()
 		delete(bookFDState.opening, lstatID)
+		releaseBookOpenSlotLocked(lstatID)
+		slotTransferred = true
 		retirePinnedBookFileLocked(file, fileID, false)
 		drainAndCloseDeferredBookFDsLocked(lstatID)
 		drainUnknownBookFDsLocked()
@@ -792,6 +951,8 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 
 	bookFDState.mu.Lock()
 	delete(bookFDState.opening, lstatID)
+	releaseBookOpenSlotLocked(lstatID)
+	slotTransferred = true
 	if existing := bookFDState.pins[lstatID]; existing != nil {
 		if existing.euid == euid && existing.uid == fst.Uid {
 			existing.borrows++
@@ -840,12 +1001,17 @@ func openAndInstallSharedBookPin(abs string, lstatID fileIdentity, wantFile *fil
 
 // acquirePinnedBookFile obtains a validated O_RDWR descriptor pinning lstatID
 // across SQLite open. Under POSIX lock fallback (or when a manual POSIX lock
-// is held on lstatID), callers coordinate and reuse a single parked descriptor
-// per inode so repeated OpenExisting calls cannot accumulate unbounded FDs.
+// is held on lstatID or /proc/locks is unreadable), callers coordinate and
+// reuse a single parked descriptor per inode so repeated OpenExisting calls
+// cannot accumulate unbounded FDs.
 func acquirePinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdentity) (*pinnedBookHandle, error) {
 	euid := uint32(os.Geteuid())
 	for {
 		bookFDState.mu.Lock()
+		drainAndCloseDeferredBookFDsLocked(lstatID)
+		drainAllDeferredBookFDsLocked(&lstatID)
+		drainUnknownBookFDsLocked()
+
 		if pin := bookFDState.pins[lstatID]; pin != nil {
 			if pin.euid != euid {
 				bookFDState.mu.Unlock()
@@ -892,7 +1058,7 @@ func acquirePinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdent
 		}
 
 		if sqlite.OFDLockingEnabled() {
-			if heldPOSIX, _ := processHoldsPOSIXLock(lstatID); !heldPOSIX {
+			if heldPOSIX, knownPOSIX := processHoldsPOSIXLock(lstatID); knownPOSIX && !heldPOSIX {
 				bookFDState.mu.Unlock()
 				return openFreshPinnedBookFile(abs, lstatID, wantFile)
 			}
@@ -902,6 +1068,15 @@ func acquirePinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdent
 			bookFDState.cond.Wait()
 			bookFDState.mu.Unlock()
 			continue
+		}
+		if err := tryReserveBookOpenSlotLocked(lstatID); err != nil {
+			if errors.Is(err, errBookOpenSlotBusy) {
+				bookFDState.cond.Wait()
+				bookFDState.mu.Unlock()
+				continue
+			}
+			bookFDState.mu.Unlock()
+			return nil, err
 		}
 		bookFDState.opening[lstatID] = true
 		bookFDState.mu.Unlock()
@@ -947,7 +1122,7 @@ func validateExistingDirPath(dir string, want *fileIdentity) (fileIdentity, erro
 	return id, nil
 }
 
-func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, error) {
+func validateExistingFilePathAllowEmpty(abs string, want *fileIdentity, allowEmpty bool) (fileIdentity, error) {
 	fi, err := os.Lstat(abs)
 	if err != nil {
 		return fileIdentity{}, fmt.Errorf("existing book database required: %w", err)
@@ -955,7 +1130,7 @@ func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, err
 	if fi.Mode() != 0600 {
 		return fileIdentity{}, errors.New("unsafe database")
 	}
-	if fi.Size() <= 0 {
+	if !allowEmpty && fi.Size() <= 0 {
 		return fileIdentity{}, errors.New("uninitialized book database")
 	}
 	id, ok := fileIdentityFromInfo(fi)
@@ -964,6 +1139,10 @@ func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, err
 		return fileIdentity{}, errors.New("unsafe database")
 	}
 	return id, nil
+}
+
+func validateExistingFilePath(abs string, want *fileIdentity) (fileIdentity, error) {
+	return validateExistingFilePathAllowEmpty(abs, want, false)
 }
 
 // openPinnedExisting pins the existing 0700 parent directory FD and obtains a
@@ -1033,7 +1212,7 @@ func openPinnedExisting(abs string, wantDir, wantFile *fileIdentity) (dirFile *o
 	return dirFile, pinned, dirID, fileID, nil
 }
 
-func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
+func isMatchingRWRegularBookFDMode(fd int, want fileIdentity, allowEmpty bool) bool {
 	if fd < 0 {
 		return false
 	}
@@ -1047,7 +1226,7 @@ func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 {
 		return false
 	}
-	if st.Size <= 0 || st.Nlink != 1 {
+	if (!allowEmpty && st.Size <= 0) || st.Nlink != 1 {
 		return false
 	}
 	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
@@ -1055,6 +1234,10 @@ func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
 		return false
 	}
 	return flags&unix.O_ACCMODE == unix.O_RDWR
+}
+
+func isMatchingRWRegularBookFD(fd int, want fileIdentity) bool {
+	return isMatchingRWRegularBookFDMode(fd, want, false)
 }
 
 var (
@@ -1209,45 +1392,81 @@ func defaultInspectSQLiteConnReadOnly(conn driver.Conn) (bool, error) {
 	return checker.IsReadOnly("main")
 }
 
-func verifyOpenBookWritable(db *sql.DB) error {
+func verifyOpenBookConn(db *sql.DB, dir, abs string, dirID, fileID fileIdentity, excludeFD int) (connOpened bool, connID fileIdentity, connIDKnown bool, err error) {
 	conn, err := db.Conn(context.Background())
 	if err != nil {
-		return err
+		return false, fileIdentity{}, false, err
 	}
+	connOpened = true
 	defer conn.Close()
-	return conn.Raw(func(driverConn any) error {
+	err = conn.Raw(func(driverConn any) error {
 		dc, ok := driverConn.(driver.Conn)
 		if !ok || dc == nil {
 			return errors.New("sqlite connection unavailable")
 		}
-		probe := inspectSQLiteConnReadOnly
-		if probe == nil {
+		probeRO := inspectSQLiteConnReadOnly
+		if probeRO == nil {
 			return errors.New("sqlite read-only check unavailable")
 		}
-		readOnly, err := probe(dc)
-		if err != nil {
-			return err
+		readOnly, roErr := probeRO(dc)
+		if roErr != nil {
+			return roErr
 		}
 		if readOnly {
+			if probeFD := inspectSQLiteConnMainFD; probeFD != nil {
+				if fd, _, fdErr := probeFD(dc); fdErr == nil && fd >= 0 {
+					var st unix.Stat_t
+					if fstatBookFD(fd, &st) == nil {
+						connID = fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+						connIDKnown = true
+					}
+				}
+			}
 			return errors.New("read-only book database")
+		}
+		gotID, gotKnown, idErr := verifySQLiteConnIdentityDetailed(dc, fileID, excludeFD, true)
+		connID = gotID
+		connIDKnown = gotKnown
+		if idErr != nil {
+			return idErr
+		}
+		if _, err := validateExistingDirPath(dir, &dirID); err != nil {
+			return err
+		}
+		if _, err := validateExistingFilePathAllowEmpty(abs, &fileID, true); err != nil {
+			return err
 		}
 		return nil
 	})
+	return connOpened, connID, connIDKnown, err
+}
+
+func verifySQLiteConnIdentityDetailed(conn driver.Conn, want fileIdentity, excludeFD int, allowEmpty bool) (fileIdentity, bool, error) {
+	probe := inspectSQLiteConnMainFD
+	if probe == nil {
+		return fileIdentity{}, false, errors.New("unsafe database")
+	}
+	fd, hasMoved, err := probe(conn)
+	if err != nil || fd < 0 {
+		return fileIdentity{}, false, errors.New("unsafe database")
+	}
+	var st unix.Stat_t
+	if fstatBookFD(fd, &st) != nil {
+		return fileIdentity{}, false, errors.New("unsafe database")
+	}
+	gotID := fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+	if hasMoved || fd == excludeFD {
+		return gotID, true, errors.New("unsafe database")
+	}
+	if !isMatchingRWRegularBookFDMode(fd, want, allowEmpty) {
+		return gotID, true, errors.New("unsafe database")
+	}
+	return gotID, true, nil
 }
 
 func verifySQLiteConnIdentity(conn driver.Conn, want fileIdentity, excludeFD int) error {
-	probe := inspectSQLiteConnMainFD
-	if probe == nil {
-		return errors.New("unsafe database")
-	}
-	fd, hasMoved, err := probe(conn)
-	if err != nil || hasMoved || fd < 0 || fd == excludeFD {
-		return errors.New("unsafe database")
-	}
-	if !isMatchingRWRegularBookFD(fd, want) {
-		return errors.New("unsafe database")
-	}
-	return nil
+	_, _, err := verifySQLiteConnIdentityDetailed(conn, want, excludeFD, false)
+	return err
 }
 
 type verifiedExistingConnector struct {
@@ -1335,6 +1554,16 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 
 	excludeFD := pinnedHandle.fd
 
+	if err := acquireBookOpenSlot(c.fileID); err != nil {
+		return nil, err
+	}
+	closerSlotTransferred := false
+	defer func() {
+		if !closerSlotTransferred {
+			releaseBookOpenSlot(c.fileID)
+		}
+	}()
+
 	conn, err := c.base.Connect(ctx)
 	if err != nil {
 		return nil, err
@@ -1343,24 +1572,33 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 		hook(c.abs)
 	}
 
-	if err := verifySQLiteConnIdentity(conn, c.fileID, excludeFD); err != nil {
-		_ = conn.Close()
+	connID, connIDKnown, err := verifySQLiteConnIdentityDetailed(conn, c.fileID, excludeFD, false)
+	if err != nil {
+		closerSlotTransferred = true
+		if connIDKnown {
+			retireBookCloserWithSlot(conn, connID, c.fileID)
+		} else {
+			retireUnknownBookCloserWithSlot(conn, c.fileID)
+		}
 		return nil, err
 	}
 	if err := c.verifyPostOpen(pinnedDir, pinnedHandle); err != nil {
-		_ = conn.Close()
+		closerSlotTransferred = true
+		retireBookCloserWithSlot(conn, c.fileID, c.fileID)
 		return nil, err
 	}
 	closeExtra()
 
 	execer, ok := conn.(driver.ExecerContext)
 	if !ok {
-		_ = conn.Close()
+		closerSlotTransferred = true
+		retireBookCloserWithSlot(conn, c.fileID, c.fileID)
 		return nil, errors.New("sqlite driver missing ExecerContext")
 	}
 	for _, pragma := range []string{`PRAGMA busy_timeout=10000`, `PRAGMA synchronous=FULL`} {
 		if _, err := execer.ExecContext(ctx, pragma, nil); err != nil {
-			_ = conn.Close()
+			closerSlotTransferred = true
+			retireBookCloserWithSlot(conn, c.fileID, c.fileID)
 			return nil, err
 		}
 	}
@@ -1396,74 +1634,133 @@ func Open(path string) (*Book, error) {
 	if e = os.MkdirAll(dir, 0700); e != nil {
 		return nil, e
 	}
-	info, e := os.Lstat(dir)
-	if e != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-		return nil, errors.New("private book directory required")
+	dirID, e := validateExistingDirPath(dir, nil)
+	if e != nil {
+		return nil, e
 	}
+
+	var fileID fileIdentity
+	var createdFile *os.File
 	if f, err := os.Lstat(abs); err == nil {
-		if !f.Mode().IsRegular() || f.Mode().Perm() != 0600 {
+		if f.Mode() != 0600 {
 			return nil, errors.New("unsafe database")
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		f, e := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-		if e == nil {
-			if st, se := f.Stat(); se == nil {
-				if id, ok := fileIdentityFromInfo(st); ok {
-					retirePinnedBookFile(f, id)
-				} else {
-					_ = f.Close()
-				}
-			} else {
-				_ = f.Close()
-			}
-		} else if !errors.Is(e, os.ErrExist) {
-			return nil, e
-		} else if st, se := os.Lstat(abs); se != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+		id, ok := fileIdentityFromInfo(f)
+		nlink, nlinkOK := fileNlinkFromInfo(f)
+		if !ok || !nlinkOK || nlink != 1 {
 			return nil, errors.New("unsafe database")
+		}
+		fileID = id
+	} else if errors.Is(err, os.ErrNotExist) {
+		cf, ce := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_CLOEXEC, 0600)
+		if ce == nil {
+			var fst unix.Stat_t
+			if fstatBookFD(int(cf.Fd()), &fst) != nil {
+				retireUnknownBookFDDirect(cf)
+				return nil, errors.New("unsafe database")
+			}
+			id := fileIdentity{dev: uint64(fst.Dev), ino: uint64(fst.Ino)}
+			if fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Mode&0o7777 != 0o600 || fst.Nlink != 1 {
+				retirePinnedBookFile(cf, id)
+				return nil, errors.New("unsafe database")
+			}
+			fileID = id
+			createdFile = cf
+		} else if !errors.Is(ce, os.ErrExist) {
+			return nil, ce
+		} else {
+			id, ve := validateExistingFilePathAllowEmpty(abs, nil, true)
+			if ve != nil {
+				return nil, errors.New("unsafe database")
+			}
+			fileID = id
 		}
 	} else {
 		return nil, err
 	}
-	var fileID fileIdentity
-	var tracked bool
-	if st, se := os.Lstat(abs); se == nil {
-		if id, ok := fileIdentityFromInfo(st); ok {
-			fileID = id
-			acquireBookFDRef(fileID)
-			tracked = true
+
+	acquireBookFDRef(fileID)
+	tracked := true
+	var db *sql.DB
+	dbOpenedConn := false
+	retireCreated := func() {
+		if createdFile != nil {
+			retirePinnedBookFile(createdFile, fileID)
+			createdFile = nil
 		}
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"}
-	db, e := openBookSQLite(uri.String())
-	if e != nil {
+	defer func() {
 		if tracked {
+			if db != nil {
+				if dbOpenedConn {
+					retireBookCloser(db, fileID)
+				} else {
+					_ = db.Close()
+				}
+			}
+			retireCreated()
 			releaseBookFDRef(fileID)
+		} else {
+			retireCreated()
 		}
+	}()
+
+	if hook := beforeOpenSQLite; hook != nil {
+		hook(abs)
+	}
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=rw&_txlock=immediate&vfs=unix"}
+	db, e = openBookSQLite(uri.String())
+	if e != nil {
 		return nil, e
 	}
 	db.SetMaxOpenConns(1)
-	if e = verifyOpenBookWritable(db); e != nil {
-		db.Close()
-		if tracked {
-			releaseBookFDRef(fileID)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
+	db.SetConnMaxLifetime(0)
+
+	excludeFD := -1
+	if createdFile != nil {
+		excludeFD = int(createdFile.Fd())
+	}
+	connOpened, connID, connIDKnown, e := verifyOpenBookConn(db, dir, abs, dirID, fileID, excludeFD)
+	if e != nil {
+		if connOpened {
+			badDB := db
+			db = nil
+			if connIDKnown {
+				retireBookCloser(badDB, connID)
+			} else {
+				retireUnknownBookCloser(badDB)
+			}
 		}
 		return nil, e
 	}
-	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);`); e != nil {
-		db.Close()
-		if tracked {
-			releaseBookFDRef(fileID)
+	dbOpenedConn = true
+	retireCreated()
+
+	for _, pragma := range []string{`PRAGMA busy_timeout=10000`, `PRAGMA synchronous=FULL`} {
+		if _, e = db.Exec(pragma); e != nil {
+			return nil, e
 		}
+	}
+	var mode string
+	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
+		return nil, e
+	}
+	if !strings.EqualFold(mode, "wal") {
+		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
+			return nil, e
+		}
+	}
+	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);`); e != nil {
 		return nil, e
 	}
 	if e = ensureBookObjects(db); e != nil {
-		db.Close()
-		if tracked {
-			releaseBookFDRef(fileID)
-		}
 		return nil, e
 	}
-	return &Book{db: db, fileID: fileID, tracked: tracked}, nil
+	b := &Book{db: db, fileID: fileID, tracked: true}
+	tracked = false
+	return b, nil
 }
 
 // OpenExisting opens an already initialized Book read-write without ever
@@ -1483,6 +1780,7 @@ func OpenExisting(path string) (*Book, error) {
 	acquireBookFDRef(fileID)
 	tracked := true
 	var db *sql.DB
+	dbOpenedConn := false
 
 	retirePinned := func() {
 		if pinnedHandle != nil {
@@ -1497,7 +1795,11 @@ func OpenExisting(path string) (*Book, error) {
 	defer func() {
 		if tracked {
 			if db != nil {
-				_ = db.Close()
+				if dbOpenedConn {
+					retireBookCloser(db, fileID)
+				} else {
+					_ = db.Close()
+				}
 			}
 			retirePinned()
 			releaseBookFDRef(fileID)
@@ -1533,6 +1835,7 @@ func OpenExisting(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
+	dbOpenedConn = true
 	_ = sqlConn.Close()
 
 	// Release validation descriptors now that SQLite's connection is bound
