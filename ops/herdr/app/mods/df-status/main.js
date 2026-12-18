@@ -130,9 +130,60 @@ function eventCursor() {
   return validCursor(value) ? value : null;
 }
 
+export function isRenderableCodexProvider(pr) {
+  return pr?.id === "codex" && pr.status === "ok" && Array.isArray(pr.windows) && pr.windows.length > 0 &&
+    pr.windows.every((w) => w && typeof w.label === "string" && w.label.trim().length > 0 &&
+      Number.isFinite(w.remPct) && w.remPct >= 0 && w.remPct <= 100);
+}
+
+// Hub providers are JSON. Keep a private snapshot, including nested window
+// history, separate from both the incoming and the displayed provider.
+const cloneCodex = (provider) => JSON.parse(JSON.stringify(provider));
+
+export function smoothCodexTelemetry(state, incomingHub) {
+  state.codexFallback = null;
+  const providers = Array.isArray(incomingHub?.quotas?.providers) ? incomingHub.quotas.providers : [];
+  const index = providers.findIndex((pr) => pr?.id === "codex");
+  const codex = providers[index];
+  if (isRenderableCodexProvider(codex)) {
+    state.lastGoodCodex = cloneCodex(codex);
+    state.codexFailStreak = 0;
+    return incomingHub;
+  }
+
+  const cached = state.lastGoodCodex;
+  if (!cached && !codex) return incomingHub;
+  const failure = incomingHub === null ? "timeout" : !codex ? "missing" :
+    codex.status === "ok" ? "invalid_windows" : String(codex.status || "error");
+  let display;
+  if (!cached) {
+    display = { ...codex, status: failure, windows: [] };
+  } else {
+    const staleTicks = ++state.codexFailStreak;
+    display = staleTicks <= 2
+      ? { ...cloneCodex(cached), stale: true, staleTicks, lastError: failure }
+      : {
+          id: "codex", label: incomingHub === null ? "Codex Pro" : cached.label || "Codex Pro",
+          status: incomingHub === null ? "error" : failure, stale: false, staleTicks, windows: [],
+        };
+  }
+
+  // A failed RPC must not bring back sessions, roles or any other hub data.
+  if (incomingHub === null) {
+    state.codexFallback = display;
+    return null;
+  }
+  const next = providers.slice();
+  next[index < 0 ? next.length : index] = display;
+  return { ...incomingHub, quotas: { ...incomingHub.quotas, providers: next } };
+}
+
 export default class DarkfactoryStatus extends View {
   init(_props, cx) {
     this.hub = null;
+    this.lastGoodCodex = null;
+    this.codexFailStreak = 0;
+    this.codexFallback = null;
     this.state = null;
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -166,14 +217,18 @@ export default class DarkfactoryStatus extends View {
   }
 
   async refreshTelemetry() {
+    let incoming = null;
     try {
       const res = await exec("__DF_HUB_HOME__/.local/bin/df-herdr-telemetry", [], { on: "cloud-hub", timeout: 15000 });
-      this.hub = res.code === 0 && res.stdout ? JSON.parse(res.stdout) : null;
+      const data = res.code === 0 && res.stdout ? JSON.parse(res.stdout) : null;
+      if (data && typeof data === "object" && !Array.isArray(data)) incoming = data;
     } catch {
-      this.hub = null;
+      // Timeout, RPC failure and malformed JSON all count as one failed tick.
     }
+    this.hub = smoothCodexTelemetry(this, incoming);
     setShared("df.telemetry", this.hub);
     setShared("df.roles", this.hub?.roles ?? null);
+    setShared("df.codexFallback", this.codexFallback);
   }
 
   async refreshState() {
@@ -233,8 +288,9 @@ export default class DarkfactoryStatus extends View {
     const selected = live?.task ?? active.taskId ?? sessionIdentity(session).taskId;
     const activeTask = selected ? localTasks.find((task) => task.id === selected)
       : localTasks.length === 1 ? localTasks[0] : null;
+    const providers = this.hub?.quotas?.providers;
     const windows = this.hub?.agyQuota?.windows ??
-      this.hub?.quotas?.providers?.find((p) => p.id === "antigravity")?.windows;
+      (Array.isArray(providers) ? providers.find((p) => p?.id === "antigravity")?.windows : null);
     const quotaPart = (label) => {
       const win = Array.isArray(windows) ? windows.find((w) => w?.label === label && Number.isFinite(w.remPct)) : null;
       return win ? `${label} ${Math.round(win.remPct)}%` : null;

@@ -15,6 +15,7 @@ import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { host } from "./test-fixtures/workspace-host.mjs";
+import { PILOT_MODELS } from "./pi-gemini-ultra-telemetry.mjs";
 import {
   DF3_WEB_URL,
   LOCAL_ANSWER_SH,
@@ -65,7 +66,7 @@ const hooks = registerHooks({
     return next(id, context);
   },
 });
-const [{ default: FactoryMap, fetchLiveDf3State, resolveDf3WebUrl }, { fetchFactoryEvents }] = await Promise.all([
+const [{ default: FactoryMap, fetchLiveDf3State, normalizePiGeminiUltra, resolveDf3WebUrl }, { fetchFactoryEvents }] = await Promise.all([
   import("./app/mods/factory-map/main.js"),
   import("./app/mods/factory-map/df3-view.js"),
 ]).finally(() => hooks.deregister());
@@ -668,6 +669,159 @@ test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗,
   assert.equal(host.execCalls.at(-1)[1].at(-1), "https://worker.example.test:7313/");
 });
 
+function piSample(at) {
+  const counts = (n) => ({ requests: n, input: 10 * n, cacheRead: 4 * n, output: 2 * n });
+  const bucket = (scale) => ({
+    ...counts(10 * scale), byModel: Object.fromEntries(PILOT_MODELS.map((name, i) => [name, counts((i + 1) * scale)])),
+  });
+  return {
+    id: "pi-gemini-ultra", label: "Pi · Gemini Ultra", provider: "google-ai-ultra", collectedAtMs: at,
+    oauth: { status: "connected", hasRefresh: true, expiresAtMs: at + 3_600_000 },
+    observedStartIso: "2026-12-17T00:00:00.000Z", pilotEndIso: "2027-01-09T00:00:00Z", daysLeft: 22,
+    rateLimitState: "OK", rateLimitUntilMs: null, today: bucket(1), pilot: bucket(3),
+  };
+}
+
+const piText = (view) => textOf(byId(view.render(), "pi-gemini-ultra-card"));
+const piResult = (sample) => ({ code: 0, stdout: JSON.stringify(sample) });
+
+test("Pi validator rejects partial metrics, unbounded deadlines and far-future worker clocks", () => {
+  const now = Date.UTC(2026, 11, 18);
+  const sample = piSample(now);
+  assert.deepEqual(normalizePiGeminiUltra(sample, now), sample);
+  assert.ok(normalizePiGeminiUltra(piSample(now + 60_000), now));
+  for (const raw of [
+    null, {}, [], piSample(now + 60_001), { ...sample, collectedAtMs: NaN }, { ...sample, id: "other" },
+    { ...sample, oauth: null }, { ...sample, oauth: { status: "connected", hasRefresh: true } },
+    { ...sample, oauth: { ...sample.oauth, expiresAtMs: Infinity } },
+    { ...sample, oauth: { ...sample.oauth, status: "unknown" } }, { ...sample, oauth: { ...sample.oauth, hasRefresh: 1 } },
+    { ...sample, daysLeft: -1 }, { ...sample, daysLeft: Infinity }, { ...sample, rateLimitState: "unknown" },
+    { ...sample, rateLimitUntilMs: now }, { ...sample, rateLimitState: "429 Exhausted" },
+    { ...sample, rateLimitState: "429 Exhausted", rateLimitUntilMs: "later" },
+    { ...sample, today: null }, { ...sample, today: { ...sample.today, cacheRead: -1 } },
+    { ...sample, pilot: { ...sample.pilot, requests: "2" } }, { ...sample, pilot: { ...sample.pilot, byModel: {} } },
+    { ...sample, today: { ...sample.today, byModel: { ...sample.today.byModel, [PILOT_MODELS[2]]: { input: 1 } } } },
+  ]) assert.equal(normalizePiGeminiUltra(raw, now), null);
+});
+
+test("Pi shares one row with the original OpenCode Go tiles, with observed counts only and no quota bars", async (t) => {
+  resetHost();
+  const now = Date.UTC(2026, 11, 18);
+  t.mock.method(Date, "now", () => now);
+  const opencode = { id: "opencode", label: "OpenCode Go", status: "ok", windows: [
+    { label: "Monthly", remPct: 62 }, { label: "5h", remPct: 37, resetIn: "1h" }, { label: "Weekly", remPct: 45 },
+  ] };
+  const bogus = { id: "pi-gemini-ultra", status: "ok", label: "bogus quota", windows: [{ label: "5h", remPct: 99 }] };
+  host.shared.set("df.telemetry", { quotas: { providers: [opencode, bogus] } });
+  const view = new FactoryMap();
+  view.init();
+  const original = "OpenCode Go 5h 1h 37% 7d 45% 30d 62%";
+  const compactText = (node) => textOf(node).trim().replace(/\s+/g, " ");
+  assert.ok(compactText(view.render()).includes(original));
+  host.execImpl = () => piResult(piSample(now));
+  await view.refreshPiGeminiUltra();
+  assert.deepEqual(host.execCalls, [["node", ["__DF_WORKER_HOME__/.local/bin/pi-gemini-ultra-telemetry.mjs"],
+    { on: "cloud-worker", timeout: 10000 }]]);
+  const tree = view.render();
+  const card = byId(tree, "pi-gemini-ultra-card");
+  const row = nodes(tree).find((el) => el.kids.includes(card));
+  assert.equal(row.kids.length, 2);
+  assert.equal(compactText(row.kids[0]), original);
+  assert.equal(row.kids[1], card);
+  assert.equal(textOf(tree).match(/OpenCode Go/g).length, 1);
+  assert.doesNotMatch(textOf(tree), /bogus quota/);
+  assert.doesNotMatch(textOf(card), /%|NaN|undefined/);
+  assert.match(textOf(card), /Pi · Gemini Ultra OK OAuth connected · 22d left · Jan 9 '27/);
+  assert.match(textOf(card), /Today \(UTC\) 10 reqs in \/ cache \/ out 100 \/ 40 \/ 20.*gemini-4-neon 1 req 10 \/ 4 \/ 2/);
+  assert.match(textOf(card), /Pilot 30 reqs in \/ cache \/ out 300 \/ 120 \/ 60.*gemini-3\.5-flash-lite 12 reqs 120 \/ 48 \/ 24/);
+  for (const model of PILOT_MODELS) assert.equal(textOf(card).split(model).length, 3);
+  host.shared.set("df.telemetry", null);
+  assert.equal(piText(view), textOf(card), "the worker sample renders independently of hub availability");
+});
+
+test("Pi rechecks OAuth and 429 on every render across failed polls, stale boundaries, outage and recovery", async (t) => {
+  resetHost();
+  const start = Date.UTC(2026, 11, 18);
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const view = new FactoryMap();
+  view.init();
+  const expired = /OAuth connected|429 Exhausted/;
+  for (const ttl of [30_000, 180_000]) {
+    now = start;
+    const sample = piSample(start);
+    sample.oauth.expiresAtMs = start + ttl;
+    sample.rateLimitState = "429 Exhausted";
+    sample.rateLimitUntilMs = start + ttl;
+    host.execImpl = () => piResult(sample);
+    await view.refreshPiGeminiUltra();
+    assert.match(piText(view), /429 Exhausted OAuth connected/);
+    now = start + ttl - 1;
+    for (const fail of [
+      () => { throw Error("offline"); }, () => ({ code: 1, stdout: JSON.stringify(piSample(now)) }),
+      () => ({ code: 0, stdout: "{" }), () => piResult({}), () => piResult(piSample(now + 60_001)),
+    ]) {
+      host.execImpl = fail;
+      await view.refreshPiGeminiUltra();
+      assert.match(piText(view), /429 Exhausted OAuth connected/);
+    }
+    if (ttl > 120_000) assert.match(piText(view), /stale/);
+    now++;
+    assert.doesNotMatch(piText(view), expired);
+    assert.match(piText(view), ttl < 120_000 ? /OK OAuth expired/ : /stale OAuth expired/);
+    now = start + 120_000;
+    assert.doesNotMatch(piText(view), /stale/);
+    now++;
+    assert.match(piText(view), /stale/);
+    now = start + 600_000;
+    assert.match(piText(view), /stale OAuth expired/);
+    assert.doesNotMatch(piText(view), expired);
+  }
+  const longLived = { ...piSample(start), rateLimitState: "429 Exhausted", rateLimitUntilMs: start + 900_000 };
+  host.execImpl = () => piResult(longLived);
+  await view.refreshPiGeminiUltra();
+  assert.match(piText(view), /stale 429 Exhausted OAuth connected/);
+  host.execImpl = () => { throw Error("timeout"); };
+  for (now of [start + 600_001, start - 60_001]) {
+    await view.refreshPiGeminiUltra();
+    assert.match(piText(view), /telemetry stale \/ unavailable/);
+    assert.doesNotMatch(piText(view), /OAuth|429 Exhausted|reqs/);
+  }
+  now = start + 700_000;
+  host.execImpl = () => piResult(piSample(now));
+  await view.refreshPiGeminiUltra();
+  assert.match(piText(view), /OK OAuth connected/);
+  assert.doesNotMatch(piText(view), /stale|unavailable/);
+});
+
+test("Codex Pro renders cold errors, cached tiles and the separate timeout channel without reviving other quotas", () => {
+  resetHost();
+  const view = new FactoryMap();
+  view.init();
+  const good = HUB_TELEMETRY_FIXTURE.quotas.providers.find((pr) => pr.id === "codex");
+  const error = { ...good, windows: [], status: "error" };
+  const setProviders = (...providers) => host.shared.set("df.telemetry", { quotas: { providers } });
+  setProviders({ ...error, status: "invalid_windows" });
+  assert.match(textOf(view.render()), /Codex Pro invalid_windows/);
+  for (const staleTicks of [1, 2]) {
+    const stale = { ...good, stale: true, staleTicks };
+    const expected = new RegExp(`Codex Pro stale ${staleTicks}/2.*88%.*60%`);
+    setProviders(stale);
+    assert.match(textOf(view.render()), expected);
+    host.shared.set("df.telemetry", null);
+    host.shared.set("df.codexFallback", stale);
+    assert.match(textOf(view.render()), expected);
+    assert.doesNotMatch(textOf(view.render()), /Antigravity Ultra|Devin/);
+  }
+  setProviders();
+  host.shared.set("df.codexFallback", { ...error, stale: false, staleTicks: 3 });
+  assert.match(textOf(view.render()), /Codex Pro error/);
+  assert.doesNotMatch(textOf(view.render()), /88%|60%|stale 3/);
+  setProviders(good);
+  assert.match(textOf(view.render()), /Codex Pro.*88%/);
+  assert.doesNotMatch(textOf(view.render()), /Codex Pro (error|stale)/);
+});
+
 test("non-blocking concurrent refresh: offline snapshot does not block df3 and offline df3 does not block Usage", async (t) => {
   resetHost();
   const origFetch = globalThis.fetch;
@@ -834,6 +988,7 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
           }
           if (name === "w" || name === "h" || name === "size") {
             const v = args[0];
+            if (name === "w" && String(v).endsWith("%")) target.__percentageWidth = true;
             if (typeof v !== "number" && (typeof v !== "string" || (v !== "auto" && !LEN_RE.test(v)))) {
               throw new Error(`invalid GPUI length in .${name}(${JSON.stringify(v)})`);
             }
@@ -886,8 +1041,8 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     TextareaState: { new: () => ({ value: () => "", set_value: () => {} }) },
   };
   const strictHerdr = {
-    checking: () => true,
-    exec: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+    checking: () => false,
+    exec: async () => piResult(piSample(Date.now())),
     focused: () => null,
     machines: () => [{ name: "cloud-worker", layout: "ready" }, { name: "cloud-hub", layout: "ready" }],
     notify: () => assert.fail("factory-map must not emit toasts"),
@@ -960,13 +1115,23 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
   };
 
   const view = new StrictFactoryMap();
-  view.init({}, { notify() {}, spawn() {} });
+  const loops = [];
+  view.init({}, { notify() {}, spawn(fn) { loops.push(fn); } });
+  assert.equal(loops.length, 3, "Pi must poll independently of the snapshot and df3");
+  let notices = 0;
+  await assert.rejects(loops[2]({
+    notify() { notices++; },
+    sleep(ms) { assert.equal(ms, 30_000); throw Error("end test tick"); },
+  }), /end test tick/);
+  assert.equal(notices, 1);
+  assert.equal(view.piGeminiUltra?.id, "pi-gemini-ultra");
 
   for (const dark of [true, false]) {
     darkMode = dark;
     const modeTag = dark ? "dark" : "light";
 
     // Empty/offline render of all views
+    view.piGeminiUltra = null;
     view.snap = null;
     view.df3.state = null;
     view.df3.scorecard = null;
@@ -990,6 +1155,7 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     }
 
     // Populated render of ALL views (including expanded composer + NeedsYou + Sparklines + Trends + Cloud €)
+    view.piGeminiUltra = piSample(Date.now());
     view.snap = USAGE_SNAPSHOT_FIXTURE;
     view.df3.state = modelMod.normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
     view.df3.scorecard = normalizeFactoryScorecard(LIVE_SCORECARD);
@@ -1000,7 +1166,12 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
 
     view.tab = "fleet";
     view.usageView = "overview";
-    assertScrollableView(view.render(), "fleet-scroll", `${modeTag}/Usage-overview`);
+    const overview = view.render();
+    assertScrollableView(overview, "fleet-scroll", `${modeTag}/Usage-overview`);
+    const elements = (el) => [el, ...el.__kids.flatMap(elements)];
+    const piCard = elements(overview).find((el) => el.__id === "pi-gemini-ultra-card");
+    assert.ok(piCard);
+    assert.equal(elements(piCard).some((el) => el.__percentageWidth), false, "no Pi percentage bars");
 
     view.usageView = "trends";
     view.trendProvider = "antigravity";

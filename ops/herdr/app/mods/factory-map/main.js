@@ -12,7 +12,7 @@ import { checking, exec, focused, machines, props, run, settings, setShared, sha
 import { safeLogText } from "./df3-model.js";
 import { Df3Controller, fetchLiveDf3State, openDf3WebObservatory, resolveDf3WebUrl } from "./df3-view.js";
 
-export { fetchLiveDf3State, openDf3WebObservatory, resolveDf3WebUrl };
+export { fetchLiveDf3State, normalizePiGeminiUltra, openDf3WebObservatory, resolveDf3WebUrl };
 
 const MOD = "factory-map";
 const ASSET = `mods/${MOD}`;
@@ -20,6 +20,11 @@ const TAB_NAME = "Factory Map";
 const SNAPSHOT_URL = "__DF_SNAPSHOT_URL__";
 const CONTROL_ROOM_URL = "__DF_CONTROL_ROOM_URL__";
 const POLL_MS = 10000;
+const PI_ULTRA_POLL_MS = 30_000;
+const PI_ULTRA_STALE_MS = 120_000;
+const PI_ULTRA_EXPIRE_MS = 10 * 60_000;
+const PI_ULTRA_CLOCK_SKEW_MS = 60_000;
+const PI_ULTRA_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"];
 const WORKER_USAGE_FRESH_MS = 120_000; // GCE telemetry is polled once per minute.
 const MONTH_LIMIT_EUR = 35.0;
 const DAY_LIMIT_EUR = 2.0;
@@ -75,6 +80,27 @@ function execResultCode(result) {
   return result && typeof result === "object" && Number.isFinite(result.code) ? result.code : null;
 }
 
+function validPiCounts(counts) {
+  return ["requests", "input", "cacheRead", "output"].every((key) =>
+    Number.isSafeInteger(counts?.[key]) && counts[key] >= 0);
+}
+
+function validPiBucket(bucket) {
+  return validPiCounts(bucket) && PI_ULTRA_MODELS.every((model) => validPiCounts(bucket.byModel?.[model]));
+}
+
+function normalizePiGeminiUltra(raw, nowMs = Date.now()) {
+  if (raw?.id !== "pi-gemini-ultra" || !Number.isFinite(raw.collectedAtMs) ||
+      raw.collectedAtMs > nowMs + PI_ULTRA_CLOCK_SKEW_MS) return null;
+  const oauth = raw.oauth;
+  if (!["connected", "expired", "disconnected"].includes(oauth?.status) || typeof oauth.hasRefresh !== "boolean" ||
+      ((oauth.status === "connected" || oauth.expiresAtMs != null) && !Number.isFinite(oauth.expiresAtMs))) return null;
+  if (!Number.isFinite(raw.daysLeft) || raw.daysLeft < 0 ||
+      !["OK", "429 Exhausted"].includes(raw.rateLimitState) ||
+      (raw.rateLimitState === "OK" ? raw.rateLimitUntilMs !== null : !Number.isFinite(raw.rateLimitUntilMs))) return null;
+  return validPiBucket(raw.today) && validPiBucket(raw.pilot) ? raw : null;
+}
+
 function cleanHostName(name) {
   if (name === "cloud-bb-hub") return "cloud-hub";
   if (name === "cloud-bb-worker") return "cloud-worker";
@@ -88,6 +114,7 @@ export default class FactoryMap extends View {
     this.from = p.from ?? null;
     this.tab = ["fleet", "df3", "sessions"].includes(p.tab) ? p.tab : "fleet"; // DEFAULT: Usage ("fleet")
     this.snap = null;
+    this.piGeminiUltra = null;
     this.error = null;
     this.wakingWorker = false;
     this.usageView = "overview";
@@ -117,6 +144,25 @@ export default class FactoryMap extends View {
         await cx2.sleep(POLL_MS);
       }
     });
+    cx.spawn(async (poll) => {
+      for (;;) {
+        await this.refreshPiGeminiUltra();
+        poll.notify();
+        await poll.sleep(PI_ULTRA_POLL_MS);
+      }
+    });
+  }
+
+  async refreshPiGeminiUltra() {
+    try {
+      const result = await exec("node", ["__DF_WORKER_HOME__/.local/bin/pi-gemini-ultra-telemetry.mjs"],
+        { on: "cloud-worker", timeout: 10000 });
+      if (execResultCode(result) !== 0) return;
+      const sample = normalizePiGeminiUltra(JSON.parse(result.stdout));
+      if (sample) this.piGeminiUltra = sample;
+    } catch {
+      // Retain the last validated sample with its original collection time.
+    }
   }
 
   ensureDf3() {
@@ -1260,9 +1306,55 @@ export default class FactoryMap extends View {
       .when(Boolean(scorecardCard), (el) => el.child(scorecardCard));
   }
 
+  renderPiGeminiUltraCard(c, u, mono) {
+    const data = this.piGeminiUltra;
+    const nowMs = Date.now();
+    const ageMs = data ? nowMs - data.collectedAtMs : Infinity;
+    const card = v_flex().id("pi-gemini-ultra-card").min_w(0).p(11).gap(8).rounded(10)
+      .bg(u.cardBg).border(1).border_color(u.border);
+    const header = h_flex().items_center().justify_between().flex_wrap().gap(5)
+      .child(div().text_size(12).font_weight(500).text_color(u.title).child("Pi · Gemini Ultra"));
+    if (ageMs > PI_ULTRA_EXPIRE_MS || ageMs < -PI_ULTRA_CLOCK_SKEW_MS) {
+      const notice = data ? "telemetry stale / unavailable" : "telemetry unavailable";
+      return card.child(header).child(div().text_size(10).text_color(c.dim).child(notice));
+    }
+
+    // Deadlines can pass between polls, even before the sample becomes stale.
+    const stale = ageMs > PI_ULTRA_STALE_MS;
+    const oauth = data.oauth.status === "connected" && data.oauth.expiresAtMs <= nowMs ? "expired" : data.oauth.status;
+    const exhausted = data.rateLimitState === "429 Exhausted" && data.rateLimitUntilMs > nowMs;
+    if (stale) header.child(this.renderProvenancePill(c, u, mono, { label: "stale", tone: "accent" }));
+    if (exhausted || !stale || data.rateLimitState === "OK") {
+      header.child(div().px(5).py(1).rounded(4).text_size(9.5).whitespace_nowrap()
+        .bg(exhausted ? c.dangerBg : c.doneBg).text_color(exhausted ? c.danger : c.doneText)
+        .child(exhausted ? "429 Exhausted" : "OK"));
+    }
+
+    const tokenLine = (counts) => `${counts.input} / ${counts.cacheRead} / ${counts.output}`;
+    const countRow = (label, counts) => h_flex().flex_wrap().justify_between().gap(3)
+      .child(div().text_size(9.5).text_color(c.soft).child(label))
+      .child(div().text_size(9.5).text_color(c.dim).child(`${counts.requests} ${counts.requests === 1 ? "req" : "reqs"}`));
+    const tile = (label, totals) => v_flex().flex_1().min_w(140).p(6).gap(4).rounded(7).bg(u.tileBg)
+      .child(countRow(label, totals))
+      .child(div().text_size(9.5).text_color(c.dim).child("in / cache / out"))
+      .child(div().text_size(10.5).font_weight(600).text_color(u.hero).child(tokenLine(totals)))
+      .children(PI_ULTRA_MODELS.map((model) => {
+        const counts = totals.byModel[model];
+        return v_flex().gap(1).child(countRow(model, counts))
+          .child(div().text_size(9.5).text_color(c.dim).child(tokenLine(counts)));
+      }));
+    return card.child(header)
+      .child(div().text_size(10).text_color(c.soft).child(`OAuth ${oauth} · ${data.daysLeft}d left · Jan 9 '27`))
+      .child(h_flex().flex_wrap().gap(6).font_family(mono)
+        .child(tile("Today (UTC)", data.today)).child(tile("Pilot", data.pilot)));
+  }
+
   renderFleetView(c) {
     const hub = shared("df.telemetry");
-    const providers = hub?.quotas?.providers ?? [];
+    const codexFallback = shared("df.codexFallback");
+    const providers = Array.isArray(hub?.quotas?.providers)
+      ? hub.quotas.providers.filter((pr) => pr && pr.id !== "pi-gemini-ultra") : [];
+    if (!providers.length && codexFallback?.id === "codex") providers.push(codexFallback);
     const liveHosts = hub?.liveHosts ?? null;
     const fallbackHosts = (this.snap?.fleetTelemetry?.hosts ?? []).map((h) => ({
       host: cleanHostName(h.host),
@@ -1361,9 +1453,6 @@ export default class FactoryMap extends View {
       .child(modeBar)
       .child(
         section("Subscriptions", (() => {
-          if (!providers.length) {
-            return [div().text_size(11.5).text_color(c.dim).child("Loading subscription quotas…")];
-          }
           const rank = (lbl = "") => {
             const s = String(lbl).toLowerCase();
             if (/\b\d+h\b|rolling/.test(s)) return 1;
@@ -1420,14 +1509,18 @@ export default class FactoryMap extends View {
 
           const cardHeader = (pr) => {
             const risk = pr.status === "ok" ? paceRiskBadge(pr) : null;
+            const stale = pr.id === "codex" && pr.status === "ok" && pr.stale === true;
             return h_flex().items_center().justify_between().gap(6)
+              .when(stale || (pr.id === "codex" && pr.status !== "ok"), (el) => el.flex_wrap())
               .child(div().text_size(12).font_weight(500).text_color(u.title).truncate().child(displayLabel(pr)))
+              .when(stale, (el) =>
+                el.child(this.renderProvenancePill(c, u, mono, { label: `stale ${pr.staleTicks}/2`, tone: "accent" })))
               .when(pr.status !== "ok", (el) =>
                 el.child(
                   div().text_size(10)
                     .text_color(pr.status === "http_403" ? c.accent : c.dim)
                     .whitespace_nowrap()
-                    .child(pr.status === "http_403" ? "no active Go plan" : pr.status)
+                    .child(pr.id !== "codex" && pr.status === "http_403" ? "no active Go plan" : pr.status)
                 )
               )
               .when(Boolean(risk), (el) => el.child(risk));
@@ -1515,6 +1608,18 @@ export default class FactoryMap extends View {
             if (devin) { rows.push(renderTilesCard(devin)); used.add("devin"); }
             if (codex) { rows.push(renderTilesCard(codex)); used.add("codex"); }
           }
+
+          const opencode = byId.get("opencode");
+          const piCard = this.renderPiGeminiUltraCard(c, u, mono);
+          if (opencode && this.piGeminiUltra) {
+            rows.push(h_flex().gap(8)
+              .child(renderTilesCard(opencode, (el) => el.flex_1()))
+              .child(piCard.flex_1()));
+          } else {
+            if (opencode) rows.push(renderTilesCard(opencode));
+            rows.push(piCard.w_full());
+          }
+          used.add("opencode");
 
           for (const pr of providers) {
             if (used.has(pr.id)) continue;

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -21,6 +21,9 @@ import {
   parseOpenCodeQuotaResponse,
 } from './telemetry-parsers.mjs';
 import { MANIFEST_NAME, applyDeploy, main as deployMain, planAppDeploy, planDeploy } from './deploy-herdr.mjs';
+import {
+  collectPiGeminiUltra, MAX_CLOCK_SKEW_MS, PILOT_END_MS, PILOT_MODELS, RATE_LIMIT_WINDOW_MS,
+} from './pi-gemini-ultra-telemetry.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NOW = Date.parse('2026-11-26T20:00:00.000Z');
@@ -55,6 +58,154 @@ async function runFile(command, args, options = {}) {
     };
   }
 }
+
+// --- standalone Pi worker telemetry (synthetic home only) ---------------------
+
+const PI_NOW = Date.UTC(2026, 11, 18, 12);
+const piRow = (timestamp, message = {}) => ({
+  type: 'message', timestamp,
+  message: { role: 'assistant', provider: 'google-ai-ultra', model: 'gemini-4-neon', ...message },
+});
+
+async function piFixture(t) {
+  const home = await mkdtemp(join(tmpdir(), 'herdr-pi-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const authPath = join(home, '.pi', 'agent', 'auth.json');
+  const sessionsDir = join(dirname(authPath), 'sessions');
+  const slug = join(sessionsDir, 'workspace');
+  await mkdir(slug, { recursive: true });
+  const collect = (extra = {}) => collectPiGeminiUltra({ authPath, sessionsDir, nowMs: PI_NOW, ...extra });
+  const log = (rows, name = 'one.jsonl') => writeFile(join(slug, name), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  return { home, authPath, sessionsDir, slug, collect, log };
+}
+
+test('Pi Gemini Ultra returns only OAuth metadata and observed counters, including through the standalone CLI', async (t) => {
+  const { home, authPath, collect, log } = await piFixture(t);
+  const disconnected = { status: 'disconnected', hasRefresh: false, expiresAtMs: null };
+  assert.deepEqual((await collect()).oauth, disconnected);
+  for (const entry of [null, false, [], 'not an entry']) {
+    await writeFile(authPath, JSON.stringify({ 'google-ai-ultra': entry }));
+    assert.deepEqual((await collect()).oauth, disconnected);
+  }
+  const auth = (entry) => writeFile(authPath, JSON.stringify({
+    other: { access: 'private-fixture-other' }, 'google-ai-ultra': entry,
+  }));
+  await auth({ access: 'private-fixture-access', refresh: 'private-fixture-refresh', expires: PI_NOW });
+  assert.deepEqual((await collect()).oauth, { status: 'expired', hasRefresh: true, expiresAtMs: PI_NOW });
+  await auth({ access: '', expires: PI_NOW + 1 });
+  assert.deepEqual((await collect()).oauth, { status: 'expired', hasRefresh: false, expiresAtMs: PI_NOW + 1 });
+  await auth({ access: 'private-fixture-access', expires: 'invalid' });
+  assert.deepEqual((await collect()).oauth, { status: 'expired', hasRefresh: false, expiresAtMs: null });
+  await auth({
+    access: 'private-fixture-access', refresh: 'private-fixture-refresh', expires: Number.MAX_SAFE_INTEGER,
+    dpopKey: 'private-fixture-key', nonce: 'private-fixture-nonce',
+  });
+  const sample = await collect();
+  assert.deepEqual(sample.oauth, { status: 'connected', hasRefresh: true, expiresAtMs: Number.MAX_SAFE_INTEGER });
+  assert.equal(sample.daysLeft, 22);
+  assert.equal(sample.pilotEndIso, '2027-01-09T00:00:00Z');
+  assert.equal(sample.observedStartIso, null);
+  assert.equal(sample.collectedAtMs, PI_NOW);
+  assert.deepEqual(Object.keys(sample.today.byModel), PILOT_MODELS);
+  assert.deepEqual(sample.today, sample.pilot);
+  await log([piRow(0, { content: 'private-fixture-prompt', errorMessage: 'private-fixture-error' })]);
+  const cli = await runFile(process.execPath, [join(HERE, 'pi-gemini-ultra-telemetry.mjs')], { env: { HOME: home } });
+  assert.equal(cli.code, 0);
+  assert.equal(cli.stderr, '');
+  assert.doesNotMatch(cli.stdout + JSON.stringify(sample), /private-fixture|dpopKey|nonce|remPct|usedPct/);
+  const output = JSON.parse(cli.stdout);
+  assert.equal(output.id, 'pi-gemini-ultra');
+  assert.equal(output.label, 'Pi · Gemini Ultra');
+  assert.equal(output.provider, 'google-ai-ultra');
+  assert.deepEqual(output.oauth, sample.oauth);
+  assert.equal(output.pilot.requests, 1);
+});
+
+test('Pi UTC today is independent from the inclusive observed pilot bounds and clock skew', async (t) => {
+  const { collect, log } = await piFixture(t);
+  assert.deepEqual(PILOT_MODELS, ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  const end = Date.UTC(2027, 0, 9);
+  const nowMs = end + 1000;
+  const first = '2026-10-01T01:02:03.000Z';
+  assert.equal(PILOT_END_MS, end);
+  assert.equal(MAX_CLOCK_SKEW_MS, 60_000);
+  const usage = n => ({ input: n * 10, cacheRead: n * 2, output: n });
+  await log([
+    piRow(undefined, { timestamp: end, model: PILOT_MODELS[2], usage: usage(3) }),
+    piRow(end + 1, { model: PILOT_MODELS[3], usage: usage(4) }),
+    piRow(nowMs + 60_000, { usage: { input: -1, cacheRead: '42', output: 1.5 } }),
+    piRow(nowMs + 60_001, { errorMessage: '429' }), piRow('invalid', { errorMessage: '429' }), piRow(null),
+    piRow(end, { provider: 'other' }), piRow(end, { role: 'user' }), piRow(end, { model: 'unknown' }),
+    { ...piRow(end), type: 'message_end' },
+  ]);
+  await log([piRow(end - 1, { model: PILOT_MODELS[1], usage: usage(2) }), piRow(first, { usage: usage(1) })], 'two.jsonl');
+  const { today, pilot, observedStartIso, daysLeft, rateLimitState } = await collect({ nowMs });
+  assert.equal(observedStartIso, first);
+  assert.equal(daysLeft, 0);
+  assert.equal(rateLimitState, 'OK');
+  const counts = (requests, n) => ({ requests, ...usage(n) });
+  assert.deepEqual(today, { ...counts(3, 7), byModel: {
+    [PILOT_MODELS[0]]: counts(1, 0), [PILOT_MODELS[1]]: counts(0, 0),
+    [PILOT_MODELS[2]]: counts(1, 3), [PILOT_MODELS[3]]: counts(1, 4),
+  } });
+  assert.deepEqual(pilot, { ...counts(3, 6), byModel: {
+    [PILOT_MODELS[0]]: counts(1, 1), [PILOT_MODELS[1]]: counts(1, 2),
+    [PILOT_MODELS[2]]: counts(1, 3), [PILOT_MODELS[3]]: counts(0, 0),
+  } });
+  const narrow = await collect({ nowMs, pilotStartMs: end - 1, pilotEndMs: end - 1 });
+  assert.equal(narrow.pilot.requests, 1);
+  assert.equal(narrow.observedStartIso, new Date(end - 1).toISOString());
+  assert.deepEqual(narrow.today, today);
+});
+
+test('Pi requires explicit rate-limit evidence, expires after 15 minutes and recovers on newer usage', async (t) => {
+  const { collect, log } = await piFixture(t);
+  const error = (ts, errorMessage) => piRow(ts, { stopReason: 'error', errorMessage });
+  const check = async (rows, deadline) => {
+    await log(rows);
+    const sample = await collect();
+    assert.equal(sample.rateLimitState, deadline === null ? 'OK' : '429 Exhausted');
+    assert.equal(sample.rateLimitUntilMs, deadline);
+  };
+  assert.equal(RATE_LIMIT_WINDOW_MS, 900_000);
+  await check([error(PI_NOW, 'OAuth timeout'), error(PI_NOW, 'network 14290'), error(PI_NOW, 429),
+    error(PI_NOW - 900_001, 'HTTP 429'), error(PI_NOW + 60_001, 'rate limit'), error('bad', '429')], null);
+  await check([error(PI_NOW - 900_000, '429')], PI_NOW);
+  for (const evidence of ['HTTP 429', 'RESOURCE_EXHAUSTED', 'Quota exceeded', 'Rate-limit']) {
+    const limited = error(PI_NOW - 1000, evidence);
+    await check([piRow(PI_NOW, { usage: {} }), limited, error(PI_NOW, 'network'), error(PI_NOW - 3000, '429'),
+      piRow(PI_NOW - 2000, { usage: { input: 1 } })], PI_NOW + 899_000);
+    await check([piRow(PI_NOW, { usage: { cacheRead: 1 } }), limited], null);
+  }
+});
+
+test('Pi skips linked and oversized auth/session files and tolerates broken or missing logs', async (t) => {
+  const { home, authPath, sessionsDir, slug, collect } = await piFixture(t);
+  const auth = JSON.stringify({ 'google-ai-ultra': { access: 'fixture', expires: PI_NOW + 1 } });
+  await writeFile(authPath, auth.padEnd(1024 * 1024));
+  assert.equal((await collect()).oauth.status, 'connected');
+  const linked = join(home, 'linked');
+  await symlink(authPath, linked);
+  assert.equal((await collect({ authPath: linked })).oauth.status, 'disconnected');
+  await writeFile(authPath, auth.padEnd(1024 * 1024 + 1));
+  assert.equal((await collect()).oauth.status, 'disconnected');
+  const file = join(slug, 'real.jsonl');
+  const line = JSON.stringify(piRow(PI_NOW));
+  const escaped = line.replace('google-ai-ultra', 'google\\u002dai-ultra');
+  await writeFile(file, `{bad\n${escaped}\n${line.slice(0, -1)}`);
+  await symlink(file, join(slug, 'linked.jsonl'));
+  await symlink(slug, join(sessionsDir, 'linked-slug'));
+  await writeFile(join(slug, 'not-a-log.txt'), line);
+  const big = join(slug, 'big.jsonl');
+  await writeFile(big, `${line}\n`);
+  await truncate(big, 16 * 1024 * 1024 + 1);
+  assert.equal((await collect()).today.requests, 1);
+  const linkedRoot = join(home, 'linked-root');
+  await symlink(sessionsDir, linkedRoot);
+  for (const dir of [linkedRoot, join(home, 'missing')]) {
+    assert.equal((await collect({ sessionsDir: dir })).today.requests, 0);
+  }
+});
 
 // --- quota forecast pace (FactoryMap) -----------------------------------------
 

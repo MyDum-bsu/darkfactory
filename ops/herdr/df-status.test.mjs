@@ -20,7 +20,7 @@ const hooks = registerHooks({
     return next(id, context);
   },
 });
-const [{ default: Status }, { default: FactoryMap }] = await Promise.all([
+const [{ default: Status, isRenderableCodexProvider, smoothCodexTelemetry }, { default: FactoryMap }] = await Promise.all([
   import("./app/mods/df-status/main.js"), import("./app/mods/factory-map/main.js"),
 ]).finally(() => hooks.deregister());
 
@@ -116,6 +116,130 @@ test("status uses live HTTPS for state and events, independently retaining cloud
   assert.equal(text(pill(status, "needs-you")), "Needs you · 1");
   assert.equal(text(pill(status, "quota")), "Gemini 5h 0% · Gemini 7d 73%");
   assert.doesNotMatch(text(status.render()), /€|old-sample|stale/);
+});
+
+const codexProvider = () => ({
+  id: "codex", label: "Codex Pro", status: "ok",
+  windows: [{ label: "5h", remPct: 73, points: [{ usedPct: 27 }] }, { label: "Weekly", remPct: 0 }],
+});
+const withCodex = (codex) => ({ ...telemetry, quotas: { providers: [...telemetry.quotas.providers, codex] } });
+
+test("only usable Codex windows are cacheable, including zero and full remaining quota", () => {
+  const valid = codexProvider();
+  assert.equal(isRenderableCodexProvider(valid), true);
+  assert.equal(isRenderableCodexProvider({ ...valid, windows: [{ label: "5h", remPct: 100 }] }), true);
+  for (const provider of [null, {}, { ...valid, id: "other" }, { ...valid, status: "error" }]) {
+    assert.equal(isRenderableCodexProvider(provider), false);
+  }
+  for (const windows of [null, {}, [], [null], [{}], [{ label: "  ", remPct: 5 }], [{ label: 1, remPct: 5 }],
+    ...[NaN, Infinity, -1, 100.1, "10", null].map((remPct) => [...valid.windows, { label: "5h", remPct }])]) {
+    assert.equal(isRenderableCodexProvider({ ...valid, windows }), false);
+  }
+});
+
+test("cold malformed Codex is safe in both map views, without creating a stale sample", async () => {
+  const status = newStatus();
+  const map = new FactoryMap();
+  map.init();
+  assert.equal(smoothCodexTelemetry(status, telemetry), telemetry);
+  for (const providers of [null, {}, [null]]) {
+    host.execImpl = () => output({ quotas: { providers } });
+    await status.refreshTelemetry();
+    assert.equal(text(pill(status, "quota")), "Quota unavailable");
+    assert.doesNotMatch(text(map.render()), /Codex Pro/);
+  }
+  for (const [upstream, expected] of [["ok", "invalid_windows"], ["error", "error"], ["http_403", "http_403"]]) {
+    const hub = withCodex({ id: "codex", status: upstream, windows: [null] });
+    host.execImpl = () => output(hub);
+    await status.refreshTelemetry();
+    const provider = host.shared.get("df.telemetry").quotas.providers.at(-1);
+    assert.equal(provider.status, expected);
+    assert.deepEqual(provider.windows, []);
+    assert.equal(status.lastGoodCodex, null);
+    assert.equal(status.codexFailStreak, 0);
+    assert.equal(host.shared.get("df.codexFallback"), null);
+    map.usageView = "overview";
+    assert.match(text(map.render()), new RegExp(`Codex Pro ${expected}`));
+    map.usageView = "trends";
+    map.trendProvider = "codex";
+    assert.match(text(map.render()), /No quota windows available/);
+  }
+  host.execImpl = () => offline;
+  await status.refreshTelemetry();
+  assert.equal(host.shared.get("df.codexFallback"), null);
+  host.execImpl = () => output(withCodex(codexProvider()));
+  await status.refreshTelemetry();
+  assert.deepEqual(status.lastGoodCodex, codexProvider());
+});
+
+test("Codex holds a private snapshot for two failures, then reports the current failure until recovery", () => {
+  for (const [bad, reason] of [
+    [telemetry, "missing"], [{}, "missing"], [withCodex({ id: "codex", status: "error" }), "error"],
+    [withCodex({ id: "codex", status: "http_503", windows: [null] }), "http_503"],
+    [withCodex({ ...codexProvider(), windows: [] }), "invalid_windows"],
+    [withCodex({ ...codexProvider(), windows: [null] }), "invalid_windows"],
+  ]) {
+    const status = newStatus();
+    const good = withCodex(codexProvider());
+    const original = structuredClone(bad);
+    assert.equal(smoothCodexTelemetry(status, good), good);
+    good.quotas.providers.at(-1).windows[0].points[0].usedPct = 100;
+    for (const tick of [1, 2, 3, 4]) {
+      const result = smoothCodexTelemetry(status, bad);
+      assert.equal(status.codexFailStreak, tick);
+      assert.equal(status.codexFallback, null);
+      assert.equal(result.roles, bad.roles);
+      if (bad.quotas) assert.equal(result.quotas.providers[0], bad.quotas.providers[0]);
+      const display = result.quotas.providers.at(-1);
+      if (tick <= 2) {
+        assert.deepEqual(display, { ...codexProvider(), stale: true, staleTicks: tick, lastError: reason });
+        display.windows[0].points[0].usedPct = 99;
+      } else {
+        assert.deepEqual(display, { id: "codex", label: "Codex Pro", status: reason, windows: [], stale: false, staleTicks: tick });
+      }
+      assert.deepEqual(status.lastGoodCodex, codexProvider());
+      assert.deepEqual(bad, original);
+    }
+    const recovery = withCodex(codexProvider());
+    assert.equal(smoothCodexTelemetry(status, recovery), recovery);
+    assert.equal(status.codexFailStreak, 0);
+  }
+});
+
+test("Codex-only timeout channel counts RPC, exit and parse failures without reviving hub data or adding exec calls", async () => {
+  const status = newStatus();
+  const good = withCodex(codexProvider());
+  host.execImpl = () => output(good);
+  await status.refreshTelemetry();
+  const failures = [() => { throw Error("timeout"); }, () => offline, () => ({ code: 0, stdout: "{" })];
+  for (const [index, fail] of failures.entries()) {
+    host.execImpl = fail;
+    await status.refreshTelemetry();
+    assert.equal(status.hub, null);
+    assert.equal(host.shared.get("df.telemetry"), null);
+    assert.equal(host.shared.get("df.roles"), null);
+    assert.deepEqual(host.shared.get("df.codexFallback"), index < 2
+      ? { ...codexProvider(), stale: true, staleTicks: index + 1, lastError: "timeout" }
+      : { id: "codex", label: "Codex Pro", status: "error", stale: false, staleTicks: 3, windows: [] });
+  }
+  host.execImpl = () => output(good);
+  await status.refreshTelemetry();
+  assert.equal(status.codexFailStreak, 0);
+  assert.equal(host.shared.get("df.codexFallback"), null);
+  assert.deepEqual(host.shared.get("df.telemetry"), good);
+  assert.deepEqual(host.shared.get("df.roles"), telemetry.roles);
+  assert.equal(host.execCalls.length, 5);
+
+  // Failure types share a single streak across both display channels.
+  host.execImpl = () => offline;
+  await status.refreshTelemetry();
+  host.execImpl = () => output(telemetry);
+  await status.refreshTelemetry();
+  assert.equal(host.shared.get("df.codexFallback"), null);
+  assert.equal(status.hub.quotas.providers.at(-1).staleTicks, 2);
+  host.execImpl = () => output(withCodex({ ...codexProvider(), windows: [null] }));
+  await status.refreshTelemetry();
+  assert.equal(status.hub.quotas.providers.at(-1).status, "invalid_windows");
 });
 
 test("each status action opens the corresponding view in the docked map", () => {
