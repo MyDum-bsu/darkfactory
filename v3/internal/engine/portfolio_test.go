@@ -129,7 +129,7 @@ func TestProviderRefresh(t *testing.T) {
 	if err = os.Chtimes(codex, stale, stale); err != nil {
 		t.Fatal(err)
 	}
-	fixture("agy", "42")
+	fixture("agy", `{"Remaining":{"agy/gemini-4-neon":42}}`)
 	if err = c.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}

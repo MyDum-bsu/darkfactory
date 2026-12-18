@@ -3,6 +3,7 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"df3/internal/scheduler"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -636,4 +637,198 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestThreeFamilyProductionTopologyRoutingAndDeadlock(t *testing.T) {
+	astra := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+
+	root := t.TempDir()
+	b, err := book.Open(filepath.Join(root, "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	prodRoleProviders := map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "agy/gemini-4-neon"},
+		"critic":      {"codex", "agy/gemini-4-neon"},
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+	}
+	eng := Engine{
+		B:       b,
+		Adapter: make(blocked, 1),
+		Policy: Policy{
+			Project:       "darkfactory",
+			Repo:          root,
+			Root:          root,
+			Home:          root,
+			Machine:       "lab",
+			L1Cmd:         "go test ./...",
+			Limits:        scheduler.Limits{Slots: 2, SlotMiB: 256},
+			Seats:         []runtime.Seat{neon, astra, opus},
+			RoleProviders: prodRoleProviders,
+		},
+	}
+
+	// Validate accepts seat-key role_providers and rejects ineligible/unknown seat keys.
+	if err := eng.Validate(); err != nil {
+		t.Fatalf("expected 3-family seat-key policy to validate, got %v", err)
+	}
+	badTeamleadPolicy := eng.Policy
+	badTeamleadPolicy.RoleProviders = map[string][]string{"teamlead": {"agy/claude-opus-5.5"}}
+	badTeamlead := Engine{B: b, Adapter: eng.Adapter, Policy: badTeamleadPolicy}
+	assertFaultCode(t, badTeamlead.Validate(), "ROLE_POOL")
+
+	badSeatKeyPolicy := eng.Policy
+	badSeatKeyPolicy.RoleProviders = map[string][]string{"worker": {"agy/nonexistent"}}
+	badSeatKey := Engine{B: b, Adapter: eng.Adapter, Policy: badSeatKeyPolicy}
+	assertFaultCode(t, badSeatKey.Validate(), "ROLE_POOL")
+
+	fullQ := map[string]int{
+		key(astra): 80,
+		key(neon):  75,
+		key(opus):  99,
+	}
+
+	// (a) Routine dual review stays strictly Astra <-> Neon; Opus is untouched.
+	t.Run("routine_dual_review_opus_untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			worker runtime.Seat
+			critic runtime.Seat
+		}{
+			{"astra_worker_neon_critic", astra, neon},
+			{"neon_worker_astra_critic", neon, astra},
+		} {
+			task := book.Task{Profile: book.ProfileFeature, Preferred: key(tc.worker), ReviewMode: "dual", Stage3Required: true}
+			w, err := eng.routeWorkerForTask(task, fullQ, nil)
+			if err != nil || w != tc.worker {
+				t.Fatalf("%s: worker=%+v err=%v, want %+v", tc.name, w, err, tc.worker)
+			}
+			c5B, err := eng.routeReviewForTask("critic", task, "", fullQ, w.Family)
+			if err != nil || c5B != tc.critic {
+				t.Fatalf("%s: 5B critic=%+v err=%v, want %+v", tc.name, c5B, err, tc.critic)
+			}
+			// Even with preferExcept=[c5B.Family], routine 5A must relax preference rather than pull Opus reserve.
+			c5A, err := eng.routeReviewWithPreference("spec_critic", task, "", fullQ, []string{c5B.Family}, w.Family)
+			if err != nil || c5A != tc.critic {
+				t.Fatalf("%s: 5A spec_critic=%+v err=%v, want %+v (Opus untouched)", tc.name, c5A, err, tc.critic)
+			}
+			if c5A == opus || c5B == opus {
+				t.Fatalf("%s: routine review unexpectedly touched Opus reserve", tc.name)
+			}
+		}
+	})
+
+	// (b) D-137 offensive audit on BOTH feature and hardened profiles: Neon worker -> Opus serves 5B & 5A.
+	t.Run("d137_audit_feature_and_hardened", func(t *testing.T) {
+		for _, profile := range []string{book.ProfileFeature, book.ProfileHardened} {
+			task := book.Task{
+				Profile:           profile,
+				SecurityAudit:     true,
+				RequireSpecReview: true,
+				Stage3Required:    true,
+			}
+			w, err := eng.routeWorkerForTask(task, fullQ, nil)
+			if err != nil || w != neon {
+				t.Fatalf("profile=%s: D-137 worker=%+v err=%v, want %+v", profile, w, err, neon)
+			}
+			for _, role := range []string{"critic", "spec_critic"} {
+				c, err := eng.routeReviewForTask(role, task, "", fullQ, w.Family)
+				if err != nil || c != opus {
+					t.Fatalf("profile=%s %s=%+v err=%v, want %+v", profile, role, c, err, opus)
+				}
+			}
+			// Without Opus quota, D-137 audit fails closed for both worker admission and review.
+			noOpusQ := map[string]int{key(astra): 80, key(neon): 75, key(opus): 0}
+			if _, err := eng.routeWorkerForTask(task, noOpusQ, nil); err != errQuota {
+				t.Fatalf("profile=%s: expected errQuota for worker when Opus exhausted, got %v", profile, err)
+			}
+			if _, err := eng.routeReviewForTask("critic", task, "", noOpusQ, neon.Family); err != errQuota {
+				t.Fatalf("profile=%s: expected errQuota for critic when Opus exhausted, got %v", profile, err)
+			}
+		}
+	})
+
+	// (c) Primary critic outage (Astra or Neon exhausted) falls back to arbiter -> Opus.
+	t.Run("primary_critic_outage_falls_back_to_opus", func(t *testing.T) {
+		task := book.Task{Profile: book.ProfileFeature, Stage3Required: true}
+
+		astraOutQ := map[string]int{key(astra): 0, key(neon): 70, key(opus): 65}
+		if w, err := eng.routeWorkerForTask(task, astraOutQ, nil); err != nil || w != neon {
+			t.Fatalf("astra outage worker=%+v err=%v, want %+v", w, err, neon)
+		}
+		if c, err := eng.routeReviewForTask("critic", task, "", astraOutQ, neon.Family); err != nil || c != opus {
+			t.Fatalf("astra outage critic=%+v err=%v, want %+v", c, err, opus)
+		}
+
+		neonOutQ := map[string]int{key(astra): 70, key(neon): 0, key(opus): 65}
+		if w, err := eng.routeWorkerForTask(task, neonOutQ, nil); err != nil || w != astra {
+			t.Fatalf("neon outage worker=%+v err=%v, want %+v", w, err, astra)
+		}
+		if c, err := eng.routeReviewForTask("critic", task, "", neonOutQ, astra.Family); err != nil || c != opus {
+			t.Fatalf("neon outage critic=%+v err=%v, want %+v", c, err, opus)
+		}
+	})
+
+	// (d) DEADLOCK arbitration selects Opus (independent 3rd family) and fails closed errQuota when exhausted.
+	t.Run("deadlock_arbitration_selects_opus_and_fails_closed", func(t *testing.T) {
+		task := book.Task{Profile: book.ProfileFeature, Stage3Required: true}
+		arb, err := eng.routeReviewForTask("arbiter", task, "", fullQ, astra.Family, neon.Family)
+		if err != nil || arb != opus {
+			t.Fatalf("DEADLOCK arbiter=%+v err=%v, want %+v", arb, err, opus)
+		}
+		arbRev, err := eng.routeReviewForTask("arbiter", task, "", fullQ, neon.Family, astra.Family)
+		if err != nil || arbRev != opus {
+			t.Fatalf("DEADLOCK arbiter (reversed)=%+v err=%v, want %+v", arbRev, err, opus)
+		}
+
+		opusExhaustedQ := map[string]int{key(astra): 80, key(neon): 75, key(opus): 4}
+		if _, err := eng.routeReviewForTask("arbiter", task, "", opusExhaustedQ, astra.Family, neon.Family); err != errQuota {
+			t.Fatalf("expected errQuota on DEADLOCK when Opus < 5, got %v", err)
+		}
+		// D-137 audit DEADLOCK (worker=google, critic=anthropic, D-137 excludes openai) has no 4th family -> errQuota.
+		auditTask := book.Task{Profile: book.ProfileHardened, SecurityAudit: true, Stage3Required: true}
+		if _, err := eng.routeReviewForTask("arbiter", auditTask, "", fullQ, neon.Family, opus.Family); err != errQuota {
+			t.Fatalf("expected errQuota on D-137 DEADLOCK with 3-family fleet, got %v", err)
+		}
+	})
+
+	// (e) Invalidated AGY subscription:<id> Ref:"0" in Book immediately yields errQuota.
+	t.Run("invalidated_agy_subscription_immediate_errquota", func(t *testing.T) {
+		now := time.Now().UnixMilli()
+		if err := b.Change(now, "seed_quota", func(x *book.Tx) error {
+			x.Put(book.Signal{ID: "subscription:" + key(astra), Kind: "subscription", At: now, Ref: "80"})
+			x.Put(book.Signal{ID: "subscription:" + key(neon), Kind: "subscription", At: now, Ref: "75"})
+			x.Put(book.Signal{ID: "subscription:" + key(opus), Kind: "subscription", At: now, Ref: "68"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task := book.Task{Profile: book.ProfileFeature, SecurityAudit: true, Stage3Required: true}
+		if arb, err := eng.routeReviewForTask("critic", task, "", eng.quota(), neon.Family); err != nil || arb != opus {
+			t.Fatalf("before invalidation expected Opus, got %+v err=%v", arb, err)
+		}
+		// Invalidate Opus subscription to Ref:"0".
+		if err := b.Change(now+1000, "invalidate_opus", func(x *book.Tx) error {
+			x.Put(book.Signal{ID: "subscription:" + key(opus), Kind: "subscription", At: now + 1000, Ref: "0"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		q := eng.quota()
+		if q[key(opus)] != 0 {
+			t.Fatalf("expected invalidated Opus quota 0, got %v", q)
+		}
+		if _, err := eng.routeReviewForTask("critic", task, "", q, neon.Family); err != errQuota {
+			t.Fatalf("expected immediate errQuota after AGY subscription Ref=0, got %v", err)
+		}
+		if _, err := eng.routeReviewForTask("arbiter", book.Task{Profile: book.ProfileFeature}, "", q, astra.Family, neon.Family); err != errQuota {
+			t.Fatalf("expected immediate errQuota on DEADLOCK after AGY subscription Ref=0, got %v", err)
+		}
+	})
 }

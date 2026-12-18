@@ -3,6 +3,7 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"df3/internal/specreview"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,11 @@ import (
 var (
 	devinSweSeat  = runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
 	devinOpusSeat = runtime.Seat{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"}
+	agyNeonSeat   = runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	agyOpusSeat   = runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	codexAstra    = runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	piAstraSeat   = runtime.Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
+	piZenDeepSeek = runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
 )
 
 func openCollectorTestBook(t *testing.T, dir string) *book.Book {
@@ -499,5 +505,318 @@ func TestDevinLimitCooldownRespected(t *testing.T) {
 	q = eng.quota()
 	if q[key(devinSweSeat)] != 100 {
 		t.Fatalf("after cooldown expiry: swe-2.1 = %d, want 100", q[key(devinSweSeat)])
+	}
+}
+
+func TestAgyGroupQuotaIsolationAndNoBareFallback(t *testing.T) {
+	divergentJSON := `{"command":{"data":{"groups":[
+		{"name":"Gemini Models","buckets":[{"remaining_fraction":0.86},{"remaining_fraction":0.19}]},
+		{"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.68},{"remaining_fraction":0.91}]}
+	]}}}`
+
+	t.Run("divergent_groups_explicit_file_and_cli", func(t *testing.T) {
+		root := t.TempDir()
+		agyFile := filepath.Join(root, "agy.json")
+		if err := os.WriteFile(agyFile, []byte(divergentJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+		b := openCollectorTestBook(t, root)
+		seats := []runtime.Seat{agyNeonSeat, agyOpusSeat}
+		c := Collector{Book: b, Seats: seats, Probes: map[string]Probe{"agy": {File: agyFile}}}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		eng := Engine{B: b, Policy: Policy{Seats: seats}}
+		q := eng.quota()
+		if q[key(agyNeonSeat)] != 19 || q[key(agyOpusSeat)] != 68 {
+			t.Fatalf("got AGY quotas %v, want neon=19 opus=68", q)
+		}
+
+		// Also verify default `agy usage --json` CLI path.
+		binDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(binDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeBinary(t, binDir, "agy", "#!/bin/sh\nif [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then /bin/cat "+agyFile+"; else exit 1; fi\n", 0700)
+		t.Setenv("PATH", binDir)
+		b2 := openCollectorTestBook(t, filepath.Join(root, "cli"))
+		cCLI := Collector{Book: b2, Seats: seats}
+		if err := cCLI.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		eng2 := Engine{B: b2, Policy: Policy{Seats: seats}}
+		q2 := eng2.quota()
+		if q2[key(agyNeonSeat)] != 19 || q2[key(agyOpusSeat)] != 68 {
+			t.Fatalf("CLI AGY quotas %v, want neon=19 opus=68", q2)
+		}
+	})
+
+	t.Run("never_fallback_bare_percent_or_cross_family_broadcast", func(t *testing.T) {
+		root := t.TempDir()
+		seats := []runtime.Seat{agyNeonSeat, agyOpusSeat}
+		for _, tc := range []struct {
+			name string
+			body string
+			want map[string]int
+		}{
+			{"bare_integer", "42", map[string]int{}},
+			{"top_level_percent", fmt.Sprintf(`{"at":%d,"percent":85}`, time.Now().UnixMilli()), map[string]int{}},
+			{"only_gemini_group", `{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":0.50}]}]}}}`, map[string]int{key(agyNeonSeat): 50}},
+			{"only_claude_group", `{"command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.70}]}]}}}`, map[string]int{key(agyOpusSeat): 70}},
+			{"invalid_claude_bucket_isolates_google", `{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":0.40}]},{"name":"Claude and GPT models","buckets":[{"remaining_fraction":null}]}]}}}`, map[string]int{key(agyNeonSeat): 40}},
+			{"out_of_range_google_bucket_isolates_claude", `{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":1.2}]},{"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.60}]}]}}}`, map[string]int{key(agyOpusSeat): 60}},
+			{"negative_bucket_invalidates_group", `{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":-0.1}]},{"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.60}]}]}}}`, map[string]int{key(agyOpusSeat): 60}},
+			{"explicit_remaining_per_seat", `{"Remaining":{"agy/claude-opus-5.5":55}}`, map[string]int{key(agyOpusSeat): 55}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := filepath.Join(root, tc.name+".json")
+				if err := os.WriteFile(f, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				c := Collector{Seats: seats, Probes: map[string]Probe{"agy": {File: f}}}
+				got := c.collect(t.Context(), "agy")
+				if len(got) != len(tc.want) {
+					t.Fatalf("collect(%s) = %v, want %v", tc.name, got, tc.want)
+				}
+				for k, v := range tc.want {
+					if got[k] != v {
+						t.Fatalf("collect(%s)[%s] = %d, want %d", tc.name, k, got[k], v)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
+	bothGroups := `{"command":{"data":{"groups":[
+		{"name":"Gemini Models","buckets":[{"remaining_fraction":0.19}]},
+		{"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.68}]}
+	]}}}`
+	onlyGemini := `{"command":{"data":{"groups":[
+		{"name":"Gemini Models","buckets":[{"remaining_fraction":0.25}]}
+	]}}}`
+	prodRoleProviders := map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "agy/gemini-4-neon"},
+		"critic":      {"codex", "agy/gemini-4-neon"},
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+	}
+
+	setup := func(t *testing.T) (string, *book.Book, Collector, *Engine, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		agyFile := filepath.Join(root, "agy.json")
+		codexFile := filepath.Join(root, "codex.json")
+		if err := os.WriteFile(agyFile, []byte(bothGroups), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(codexFile, []byte(`{"Remaining":{"codex/gpt-6.3-astra":82}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		seats := []runtime.Seat{agyNeonSeat, codexAstra, agyOpusSeat}
+		c := Collector{
+			Book:  b,
+			Seats: seats,
+			Probes: map[string]Probe{
+				"agy":   {File: agyFile},
+				"codex": {File: codexFile},
+			},
+		}
+		eng := &Engine{B: b, Policy: Policy{Seats: seats, RoleProviders: prodRoleProviders}}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return root, b, c, eng, agyFile, codexFile
+	}
+
+	t.Run("missing_claude_group_invalidates_only_opus", func(t *testing.T) {
+		_, b, c, eng, agyFile, _ := setup(t)
+		// Before invalidation, both engine D-137 and specreview D-137 route to Opus.
+		auditTask := book.Task{Profile: book.ProfileFeature, SecurityAudit: true, Stage3Required: true}
+		if seat, err := eng.routeReviewForTask("critic", auditTask, "", eng.quota(), agyNeonSeat.Family); err != nil || seat != agyOpusSeat {
+			t.Fatalf("pre-invalidation engine D-137 = %+v err=%v, want Opus", seat, err)
+		}
+		stPre, _ := b.View(0)
+		srQPre := specreview.ResolveBookQuota(stPre, eng.Seats, nil, time.Now().UnixMilli())
+		if seat, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQPre, []string{"google"}, true); err != nil || seat != agyOpusSeat {
+			t.Fatalf("pre-invalidation specreview D-137 = %+v err=%v, want Opus", seat, err)
+		}
+
+		// Refresh with missing "Claude and GPT models" group.
+		if err := os.WriteFile(agyFile, []byte(onlyGemini), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sig := st.Signals["subscription:"+key(agyOpusSeat)]; sig.Kind != "subscription" || sig.Ref != "0" || sig.At == 0 {
+			t.Fatalf("expected invalidated subscription:agy/claude-opus-5.5 Ref=0, got %+v", sig)
+		}
+		if sig := st.Signals["subscription:"+key(agyNeonSeat)]; sig.Ref != "25" {
+			t.Fatalf("expected updated subscription:agy/gemini-4-neon Ref=25, got %+v", sig)
+		}
+		// Engine routing blocks immediately.
+		q := eng.quota()
+		if q[key(agyNeonSeat)] != 25 || q[key(agyOpusSeat)] != 0 {
+			t.Fatalf("post-invalidation engine quota = %v, want neon=25 opus=0", q)
+		}
+		if _, err := eng.routeReviewForTask("critic", auditTask, "", q, agyNeonSeat.Family); err != errQuota {
+			t.Fatalf("engine D-137 must immediately fail with errQuota, got %v", err)
+		}
+		// Stage 3 specreview routing blocks immediately.
+		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
+		if srQ[key(agyOpusSeat)] != 0 || srQ[key(agyNeonSeat)] != 25 {
+			t.Fatalf("post-invalidation specreview quota = %v, want neon=25 opus=0", srQ)
+		}
+		if _, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQ, []string{"google"}, true); err == nil {
+			t.Fatalf("specreview D-137 must immediately fail closed after Opus invalidation")
+		}
+	})
+
+	t.Run("malformed_agy_json_invalidates_all_agy_seats", func(t *testing.T) {
+		_, b, c, eng, agyFile, _ := setup(t)
+		if err := os.WriteFile(agyFile, []byte(`{malformed`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := b.View(0)
+		if st.Signals["probe:agy"].Ref != "QUOTA_UNAVAILABLE" {
+			t.Fatalf("probe:agy = %q, want QUOTA_UNAVAILABLE", st.Signals["probe:agy"].Ref)
+		}
+		if st.Signals["subscription:"+key(agyNeonSeat)].Ref != "0" || st.Signals["subscription:"+key(agyOpusSeat)].Ref != "0" {
+			t.Fatalf("expected both AGY subscriptions Ref=0, got neon=%q opus=%q", st.Signals["subscription:"+key(agyNeonSeat)].Ref, st.Signals["subscription:"+key(agyOpusSeat)].Ref)
+		}
+		q := eng.quota()
+		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 0 || q[key(codexAstra)] != 82 {
+			t.Fatalf("unexpected quota after malformed AGY: %v", q)
+		}
+		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
+		if _, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQ, []string{"openai"}, false); err == nil {
+			t.Fatalf("expected specreview to fail closed when both AGY seats invalidated")
+		}
+	})
+
+	t.Run("stale_agy_file_invalidates_agy_while_preserving_codex_grace", func(t *testing.T) {
+		_, b, c, eng, agyFile, codexFile := setup(t)
+		stale := time.Now().Add(-8 * time.Minute)
+		if err := os.Chtimes(agyFile, stale, stale); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(codexFile, stale, stale); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := b.View(0)
+		if st.Signals["subscription:"+key(agyNeonSeat)].Ref != "0" || st.Signals["subscription:"+key(agyOpusSeat)].Ref != "0" {
+			t.Fatalf("stale AGY file must invalidate AGY seats to Ref=0")
+		}
+		if st.Signals["subscription:"+key(codexAstra)].Ref != "82" {
+			t.Fatalf("stale codex file must preserve grace signal 82, got %q", st.Signals["subscription:"+key(codexAstra)].Ref)
+		}
+		q := eng.quota()
+		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 0 || q[key(codexAstra)] != 82 {
+			t.Fatalf("unexpected quota after stale files: %v", q)
+		}
+	})
+
+	t.Run("preserves_quota_zero_cooldown_receipt", func(t *testing.T) {
+		_, b, c, eng, agyFile, _ := setup(t)
+		now := time.Now().UnixMilli()
+		if err := b.Change(now, "rate_limited", func(x *book.Tx) error {
+			x.Put(book.Signal{ID: "quota:" + key(agyNeonSeat), Kind: "quota", At: x.At, Ref: "0"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Malformed refresh invalidates subscription:<id>, must NOT overwrite/delete quota:<id>.
+		if err := os.WriteFile(agyFile, []byte(`{bad`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// Recovery refresh sets subscription back to 19, yet active 5m quota:<id>=0 receipt MUST still win.
+		if err := os.WriteFile(agyFile, []byte(bothGroups), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := b.View(0)
+		if st.Signals["quota:"+key(agyNeonSeat)].Ref != "0" {
+			t.Fatalf("quota:<id> receipt was altered: %+v", st.Signals["quota:"+key(agyNeonSeat)])
+		}
+		q := eng.quota()
+		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 68 {
+			t.Fatalf("expected neon cooldown=0 and opus=68, got %v", q)
+		}
+		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
+		if srQ[key(agyNeonSeat)] != 0 || srQ[key(agyOpusSeat)] != 68 {
+			t.Fatalf("expected specreview neon cooldown=0 and opus=68, got %v", srQ)
+		}
+	})
+}
+
+func TestPiDeepSeekFreeNeverInheritsGenericPiQuota(t *testing.T) {
+	root := t.TempDir()
+	seats := []runtime.Seat{piAstraSeat, piZenDeepSeek}
+
+	// 1. Generic provider-level percent must populate pi/gpt-6.3-astra but NEVER pi/deepseek-v4.1-flash-free.
+	genericFile := filepath.Join(root, "pi-generic.json")
+	if err := os.WriteFile(genericFile, []byte(fmt.Sprintf(`{"at":%d,"percent":80}`, time.Now().UnixMilli())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := Collector{Seats: seats, Probes: map[string]Probe{"pi": {File: genericFile}}}
+	got := c.collect(t.Context(), "pi")
+	if got[key(piAstraSeat)] != 80 {
+		t.Fatalf("expected pi/gpt-6.3-astra=80, got %v", got)
+	}
+	if _, exists := got[key(piZenDeepSeek)]; exists {
+		t.Fatalf("pi/deepseek-v4.1-flash-free must NEVER inherit generic pi percent: %v", got)
+	}
+
+	// 2. Bare integer must also NOT populate pi/deepseek-v4.1-flash-free.
+	bareFile := filepath.Join(root, "pi-bare.txt")
+	if err := os.WriteFile(bareFile, []byte("75"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cBare := Collector{Seats: seats, Probes: map[string]Probe{"pi": {File: bareFile}}}
+	gotBare := cBare.collect(t.Context(), "pi")
+	if gotBare[key(piAstraSeat)] != 75 {
+		t.Fatalf("expected pi/gpt-6.3-astra=75, got %v", gotBare)
+	}
+	if _, exists := gotBare[key(piZenDeepSeek)]; exists {
+		t.Fatalf("pi/deepseek-v4.1-flash-free must NEVER inherit bare pi percent: %v", gotBare)
+	}
+
+	// 3. Explicit per-seat Remaining and Headers ARE honored for pi/deepseek-v4.1-flash-free.
+	remFile := filepath.Join(root, "pi-remaining.json")
+	if err := os.WriteFile(remFile, []byte(fmt.Sprintf(`{"at":%d,"remaining":{"pi/deepseek-v4.1-flash-free":55}}`, time.Now().UnixMilli())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cRem := Collector{Seats: seats, Probes: map[string]Probe{"pi": {File: remFile}}}
+	if gotRem := cRem.collect(t.Context(), "pi"); gotRem[key(piZenDeepSeek)] != 55 {
+		t.Fatalf("expected explicit remaining=55 for pi/deepseek-v4.1-flash-free, got %v", gotRem)
+	}
+
+	hdrFile := filepath.Join(root, "pi-headers.json")
+	if err := os.WriteFile(hdrFile, []byte(fmt.Sprintf(`{"at":%d,"headers":{"pi/deepseek-v4.1-flash-free":{"x-remaining-7d-percent":"61"}}}`, time.Now().UnixMilli())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cHdr := Collector{Seats: seats, Probes: map[string]Probe{"pi": {File: hdrFile}}}
+	if gotHdr := cHdr.collect(t.Context(), "pi"); gotHdr[key(piZenDeepSeek)] != 61 {
+		t.Fatalf("expected explicit header=61 for pi/deepseek-v4.1-flash-free, got %v", gotHdr)
 	}
 }

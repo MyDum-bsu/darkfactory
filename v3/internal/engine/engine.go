@@ -184,7 +184,7 @@ func (e *Engine) Validate() error {
 			return fault.New("ROLE_POOL", "Each restricted role needs at least one provider")
 		}
 		for _, p := range providers {
-			if role == "check" || !slices.ContainsFunc(e.Seats, func(s runtime.Seat) bool { return s.Provider == p && s.Eligible(role) }) {
+			if role == "check" || !slices.ContainsFunc(e.Seats, func(s runtime.Seat) bool { return runtime.MatchesRoleEntry(s, p) && s.Eligible(role) }) {
 				return fault.New("ROLE_POOL", "Role provider must match an enrolled eligible seat")
 			}
 		}
@@ -209,7 +209,9 @@ func (e *Engine) pool(role string) []runtime.Seat {
 		providers = e.RoleProviders["critic"]
 	}
 	seats := slices.DeleteFunc(slices.Clone(e.Seats), func(s runtime.Seat) bool {
-		return !s.Eligible(role) || len(providers) > 0 && !slices.Contains(providers, s.Provider)
+		return !s.Eligible(role) || len(providers) > 0 && !slices.ContainsFunc(providers, func(entry string) bool {
+			return runtime.MatchesRoleEntry(s, entry)
+		})
 	})
 	if role == "spec_critic" && len(seats) == 0 {
 		return e.pool("critic")

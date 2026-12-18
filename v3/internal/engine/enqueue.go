@@ -704,7 +704,9 @@ func workerEligibleSeats(seats []runtime.Seat, roleProviders map[string][]string
 		if !s.Eligible("worker") {
 			continue
 		}
-		if len(allowed) > 0 && !slices.Contains(allowed, s.Provider) {
+		if len(allowed) > 0 && !slices.ContainsFunc(allowed, func(entry string) bool {
+			return runtime.MatchesRoleEntry(s, entry)
+		}) {
 			continue
 		}
 		out = append(out, s)

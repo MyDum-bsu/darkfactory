@@ -25,6 +25,7 @@ import (
 const QuotaInterval = 2 * time.Minute
 const quotaGrace = 15 * time.Minute
 const devinFreeSeatID = "devin/swe-2.1"
+const piDeepSeekFreeSeatID = "pi/deepseek-v4.1-flash-free"
 
 func devinCredentialsReady() bool {
 	home := os.Getenv("HOME")
@@ -160,7 +161,7 @@ func codexQuota(ctx context.Context) (int, bool) {
 	return 0, false
 }
 
-func agyQuota(raw []byte) (int, bool) {
+func agyGroupQuotas(raw []byte) map[string]int {
 	var v struct {
 		Command struct {
 			Data struct {
@@ -174,21 +175,44 @@ func agyQuota(raw []byte) (int, bool) {
 		}
 	}
 	if strict.Decode(raw, &v) != nil {
-		return 0, false
+		return nil
 	}
-	pct := 101
+	groupFamily := map[string]string{
+		"Gemini Models":         "google",
+		"Claude and GPT models": "anthropic",
+	}
+	out := map[string]int{}
+	invalid := map[string]bool{}
 	for _, g := range v.Command.Data.Groups {
-		if g.Name != "Gemini Models" {
+		fam, ok := groupFamily[g.Name]
+		if !ok || invalid[fam] {
 			continue
 		}
+		if len(g.Buckets) == 0 {
+			delete(out, fam)
+			invalid[fam] = true
+			continue
+		}
+		pct := 101
+		if cur, has := out[fam]; has {
+			pct = cur
+		}
+		valid := true
 		for _, b := range g.Buckets {
-			if b.Remaining == nil || *b.Remaining < 0 || *b.Remaining > 1 {
-				return 0, false
+			if b.Remaining == nil || math.IsNaN(*b.Remaining) || math.IsInf(*b.Remaining, 0) || *b.Remaining < 0 || *b.Remaining > 1 {
+				valid = false
+				break
 			}
 			pct = min(pct, int(math.Floor(100**b.Remaining)))
 		}
+		if !valid || pct < 0 || pct > 100 {
+			delete(out, fam)
+			invalid[fam] = true
+			continue
+		}
+		out[fam] = pct
 	}
-	return pct, pct <= 100
+	return out
 }
 
 func readProbe(ctx context.Context, p Probe) ([]byte, bool) {
@@ -235,6 +259,7 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 	p, explicit := c.Probes[provider]
 	var pct int
 	var known bool
+	var agyGroups map[string]int
 	var source struct {
 		At        int64
 		Percent   *int
@@ -254,7 +279,7 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			pct, known = codexQuota(ctx)
 		}
 	case !explicit && provider == "agy":
-		for attempt := 0; attempt < 2 && !known && ctx.Err() == nil; attempt++ {
+		for attempt := 0; attempt < 2 && len(agyGroups) == 0 && ctx.Err() == nil; attempt++ {
 			if attempt > 0 {
 				select {
 				case <-ctx.Done():
@@ -263,7 +288,7 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 				}
 			}
 			if raw, ok := readProbe(ctx, Probe{Command: "agy", Args: []string{"usage", "--json"}}); ok {
-				pct, known = agyQuota(raw)
+				agyGroups = agyGroupQuotas(raw)
 			}
 		}
 	default:
@@ -298,14 +323,16 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			if source.At != 0 && (source.At > now || source.At <= now-300000) {
 				return out
 			}
-			if source.Percent != nil {
-				pct = *source.Percent
-				known = true
-			} else if provider == "agy" {
-				pct, known = agyQuota(raw)
-			}
-			if !known {
-				pct, known = usagePercent(raw, provider, time.Now())
+			if provider == "agy" {
+				agyGroups = agyGroupQuotas(raw)
+			} else {
+				if source.Percent != nil {
+					pct = *source.Percent
+					known = true
+				}
+				if !known {
+					pct, known = usagePercent(raw, provider, time.Now())
+				}
 			}
 		} else {
 			return out
@@ -319,8 +346,17 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 		n, ok := source.Remaining[id]
 		if h, has := source.Headers[id]; has {
 			n, ok = runtime.QuotaHeader(h)
-		} else if !ok && (provider != "devin" || id == devinFreeSeatID) {
-			n, ok = pct, known
+		} else if !ok {
+			switch {
+			case provider == "agy":
+				n, ok = agyGroups[s.Family]
+			case provider == "devin" && id != devinFreeSeatID:
+				// Paid devin seats require explicit per-seat usage.
+			case provider == "pi" && id == piDeepSeekFreeSeatID:
+				// OpenCode Zen DeepSeek seat never inherits generic provider-level pi quota.
+			default:
+				n, ok = pct, known
+			}
 		}
 		if ok && n >= 0 && n <= 100 {
 			out[id] = n
@@ -363,6 +399,20 @@ func (c Collector) Refresh(ctx context.Context) error {
 			x.Put(book.Signal{ID: "probe:" + o.provider, Kind: "probe", At: x.At, Ref: status})
 			for id, pct := range o.values {
 				x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: strconv.Itoa(pct)})
+			}
+			if o.provider == "agy" {
+				for _, s := range c.Seats {
+					if !s.Valid() || s.Provider != "agy" {
+						continue
+					}
+					id := key(s)
+					if _, ok := o.values[id]; ok {
+						continue
+					}
+					if prev, exists := x.Signals["subscription:"+id]; exists && prev.ID != "" && prev.Ref != "0" {
+						x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: "0"})
+					}
+				}
 			}
 			return nil
 		}); err != nil {

@@ -973,3 +973,100 @@ func TestEnqueuePreferredModelAgyOpusD139(t *testing.T) {
 	})
 	assertFaultCode(t, err, "PLAN_MODEL")
 }
+
+func TestEnqueueSeatKeyRoleProvidersWorkerAdmissionAndDispatch(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+
+	astra := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	prodSeats := []runtime.Seat{neon, astra, opus}
+
+	makePlan := func(planID, specRel, preferred string) string {
+		env.writeRepoFile(specRel, []byte("# Spec "+planID+"\n"))
+		p := EnqueuePlan{
+			PlanID:   planID,
+			Project:  "demo",
+			Profile:  book.ProfileFeature,
+			Outcome:  "Verify seat-key worker role_providers",
+			SpecPath: specRel,
+			Tickets: []EnqueueTicket{
+				{
+					IDRef:          "t1",
+					Title:          "Seat-key worker test",
+					DoD:            "Unit tests pass",
+					AllowedPaths:   []string{"v3/internal/engine/enqueue.go"},
+					Priority:       2,
+					Stack:          "go",
+					Field:          "bluefield",
+					PreferredModel: preferred,
+				},
+			},
+		}
+		rel := "docs/plan-" + planID + ".json"
+		env.writeRepoFile(rel, marshalPlan(t, p))
+		return rel
+	}
+
+	// 1. Default production worker: ["codex", "agy/gemini-4-neon"] accepts agy/gemini-4-neon.
+	neonPlan := makePlan("seatkey-neon-ok", "docs/spec-seatkey-neon.md", "agy/gemini-4-neon")
+	srNeon, _ := env.recordSpecReview("demo", "docs/spec-seatkey-neon.md", neonPlan, "", book.ProfileFeature, "pass", 0, "", "", 1)
+	cfgDefault := env.cfg()
+	cfgDefault.Seats = prodSeats
+	cfgDefault.RoleProviders = map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "agy/gemini-4-neon"},
+		"critic":      {"codex", "agy/gemini-4-neon"},
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+	}
+	resNeon, err := Enqueue(cfgDefault, EnqueueRequest{PlanFile: neonPlan, SpecReviewID: srNeon.ID})
+	if err != nil {
+		t.Fatalf("expected agy/gemini-4-neon to be accepted under worker=[codex, agy/gemini-4-neon], got %v", err)
+	}
+	if resNeon.Tasks[0].Preferred != "agy/gemini-4-neon" {
+		t.Fatalf("got preferred %q, want agy/gemini-4-neon", resNeon.Tasks[0].Preferred)
+	}
+
+	// 2. Same production worker: ["codex", "agy/gemini-4-neon"] rejects agy/claude-opus-5.5 with PLAN_MODEL.
+	opusBlockedPlan := makePlan("seatkey-opus-blocked", "docs/spec-seatkey-opus-blocked.md", "agy/claude-opus-5.5")
+	srOpusBlocked, _ := env.recordSpecReview("demo", "docs/spec-seatkey-opus-blocked.md", opusBlockedPlan, "", book.ProfileFeature, "pass", 0, "", "", 1)
+	_, err = Enqueue(cfgDefault, EnqueueRequest{PlanFile: opusBlockedPlan, SpecReviewID: srOpusBlocked.ID})
+	assertFaultCode(t, err, "PLAN_MODEL")
+
+	// 3. Explicit opt-in worker: ["codex", "agy/gemini-4-neon", "agy/claude-opus-5.5"] accepts agy/claude-opus-5.5
+	// through BOTH Enqueue admission AND Engine worker dispatch routing.
+	opusAllowedPlan := makePlan("seatkey-opus-allowed", "docs/spec-seatkey-opus-allowed.md", "agy/claude-opus-5.5")
+	srOpusAllowed, _ := env.recordSpecReview("demo", "docs/spec-seatkey-opus-allowed.md", opusAllowedPlan, "", book.ProfileFeature, "pass", 0, "", "", 1)
+	cfgOptIn := cfgDefault
+	cfgOptIn.RoleProviders = map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "agy/gemini-4-neon", "agy/claude-opus-5.5"},
+		"critic":      {"codex", "agy/gemini-4-neon"},
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+	}
+	resOpus, err := Enqueue(cfgOptIn, EnqueueRequest{PlanFile: opusAllowedPlan, SpecReviewID: srOpusAllowed.ID})
+	if err != nil {
+		t.Fatalf("expected agy/claude-opus-5.5 to be accepted when explicitly listed in worker role_providers, got %v", err)
+	}
+	st, err := env.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := st.Tasks[resOpus.Tasks[0].TaskID]
+	if task.Preferred != "agy/claude-opus-5.5" {
+		t.Fatalf("expected task Preferred=agy/claude-opus-5.5, got %q", task.Preferred)
+	}
+
+	eng := Engine{Policy: Policy{
+		Seats:         prodSeats,
+		RoleProviders: cfgOptIn.RoleProviders,
+	}}
+	q := map[string]int{key(astra): 80, key(neon): 80, key(opus): 75}
+	gotWorker, err := eng.routeWorkerForTask(task, q, nil)
+	if err != nil || gotWorker != opus {
+		t.Fatalf("dispatch routeWorkerForTask = %+v err=%v, want %+v", gotWorker, err, opus)
+	}
+}

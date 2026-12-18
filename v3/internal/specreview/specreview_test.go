@@ -2121,3 +2121,81 @@ func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {
 		t.Fatalf("expected pi inner argv to contain google/gemini-4-neon, got %v", argvPiNeon)
 	}
 }
+
+func TestSelectSeatSeatKeyAndArbiterFallback(t *testing.T) {
+	astra := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	piZen := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
+
+	seats := []runtime.Seat{neon, astra, opus}
+	roleProviders := map[string][]string{
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+	}
+	fullQ := map[string]int{
+		"codex/gpt-6.3-astra":  80,
+		"agy/gemini-4-neon":    75,
+		"agy/claude-opus-5.5":  95,
+	}
+
+	// 1. Routine Google-authored picks Astra (Opus untouched).
+	if seat, err := SelectSeat(seats, roleProviders, fullQ, []string{"google"}, false); err != nil || seat != astra {
+		t.Fatalf("routine google-authored = %+v err=%v, want %+v", seat, err, astra)
+	}
+
+	// 2. Routine OpenAI-authored picks Neon via exact seat key "agy/gemini-4-neon" (Opus untouched).
+	if seat, err := SelectSeat(seats, roleProviders, fullQ, []string{"openai"}, false); err != nil || seat != neon {
+		t.Fatalf("routine openai-authored = %+v err=%v, want %+v", seat, err, neon)
+	}
+
+	// 3. Primary outage (Astra exhausted on google-authored, or Neon exhausted on openai-authored) falls back to arbiter -> Opus.
+	astraOutQ := map[string]int{"codex/gpt-6.3-astra": 0, "agy/gemini-4-neon": 75, "agy/claude-opus-5.5": 68}
+	if seat, err := SelectSeat(seats, roleProviders, astraOutQ, []string{"google"}, false); err != nil || seat != opus {
+		t.Fatalf("primary outage (astra=0) = %+v err=%v, want %+v", seat, err, opus)
+	}
+	neonOutQ := map[string]int{"codex/gpt-6.3-astra": 80, "agy/gemini-4-neon": 0, "agy/claude-opus-5.5": 68}
+	if seat, err := SelectSeat(seats, roleProviders, neonOutQ, []string{"openai"}, false); err != nil || seat != opus {
+		t.Fatalf("primary outage (neon=0) = %+v err=%v, want %+v", seat, err, opus)
+	}
+
+	// 4. D-137 security audit on Google-authored excludes openai + google -> falls back to arbiter -> picks Opus.
+	if seat, err := SelectSeat(seats, roleProviders, fullQ, []string{"google"}, true); err != nil || seat != opus {
+		t.Fatalf("D-137 audit google-authored = %+v err=%v, want %+v", seat, err, opus)
+	}
+
+	// 5. Invalidated AGY subscription:agy/claude-opus-5.5 Ref:"0" via ResolveBookQuota fails closed QUOTA_EMPTY.
+	now := time.Now().UnixMilli()
+	state := book.State{
+		Signals: map[string]book.Signal{
+			"subscription:codex/gpt-6.3-astra":  {ID: "subscription:codex/gpt-6.3-astra", Kind: "subscription", At: now, Ref: "80"},
+			"subscription:agy/gemini-4-neon":    {ID: "subscription:agy/gemini-4-neon", Kind: "subscription", At: now, Ref: "75"},
+			"subscription:agy/claude-opus-5.5":  {ID: "subscription:agy/claude-opus-5.5", Kind: "subscription", At: now, Ref: "0"},
+		},
+	}
+	resolvedQ := ResolveBookQuota(state, seats, nil, now+1000)
+	if resolvedQ["agy/claude-opus-5.5"] != 0 {
+		t.Fatalf("expected ResolveBookQuota opus=0, got %v", resolvedQ)
+	}
+	_, err := SelectSeat(seats, roleProviders, resolvedQ, []string{"google"}, true)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+
+	// 6. Without configured arbiter role_providers, D-137 audit fails closed instead of bypassing spec_review restriction.
+	noArbiterRoles := map[string][]string{"spec_review": {"codex", "agy/gemini-4-neon"}}
+	_, err = SelectSeat(seats, noArbiterRoles, fullQ, []string{"google"}, true)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+
+	// 7. Ineligible spec_review seat (pi/deepseek-v4.1-flash-free) listed in arbiter is still rejected fail-closed.
+	seatsWithZen := []runtime.Seat{neon, astra, piZen}
+	zenArbiterRoles := map[string][]string{
+		"spec_review": {"codex", "agy/gemini-4-neon"},
+		"arbiter":     {"pi/deepseek-v4.1-flash-free", "codex", "agy/gemini-4-neon"},
+	}
+	zenQ := map[string]int{
+		"codex/gpt-6.3-astra":        80,
+		"agy/gemini-4-neon":          75,
+		"pi/deepseek-v4.1-flash-free": 90,
+	}
+	_, err = SelectSeat(seatsWithZen, zenArbiterRoles, zenQ, []string{"google"}, true)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+}

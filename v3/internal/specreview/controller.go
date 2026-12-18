@@ -163,22 +163,12 @@ func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID str
 	}, nil
 }
 
-// SelectSeat selects an eligible Stage 3 reviewer seat respecting RoleProviders,
-// AuthorFamilies exclusion, D-88 OpenAI exclusion, engineering preference order
+// SelectSeat selects an eligible Stage 3 reviewer seat respecting RoleProviders
+// (including exact seat keys via runtime.MatchesRoleEntry and arbiter fallback on
+// securityAudit or primary pool outage), AuthorFamilies exclusion, D-88/D-137
+// OpenAI exclusion, engineering preference order
 // (openai/gpt-6.3-astra -> devin/swe-2.1 -> other non-anthropic -> anthropic), and quota.
 func SelectSeat(seats []runtime.Seat, roleProviders map[string][]string, quota map[string]int, authorFamilies []string, securityAudit bool) (runtime.Seat, error) {
-	allowedProviders := roleProviders["spec_review"]
-	var candidates []runtime.Seat
-	for _, s := range seats {
-		if !s.Eligible("spec_review") {
-			continue
-		}
-		if len(allowedProviders) > 0 && !slices.Contains(allowedProviders, s.Provider) {
-			continue
-		}
-		candidates = append(candidates, s)
-	}
-
 	// Default engineering preference: openai/gpt-6.3-astra -> devin/swe-2.1 -> others -> anthropic/claude-opus-5.5
 	rank := func(s runtime.Seat) int {
 		switch {
@@ -192,27 +182,49 @@ func SelectSeat(seats []runtime.Seat, roleProviders map[string][]string, quota m
 			return 3
 		}
 	}
-	slices.SortStableFunc(candidates, func(a, b runtime.Seat) int {
-		ra, rb := rank(a), rank(b)
-		if ra < rb {
-			return -1
+	matchPool := func(allowed []string) []runtime.Seat {
+		var out []runtime.Seat
+		for _, s := range seats {
+			if !s.Eligible("spec_review") {
+				continue
+			}
+			if len(allowed) > 0 && !slices.ContainsFunc(allowed, func(entry string) bool {
+				return runtime.MatchesRoleEntry(s, entry)
+			}) {
+				continue
+			}
+			out = append(out, s)
 		}
-		if ra > rb {
-			return 1
-		}
-		return 0
-	})
+		slices.SortStableFunc(out, func(a, b runtime.Seat) int {
+			ra, rb := rank(a), rank(b)
+			if ra < rb {
+				return -1
+			}
+			if ra > rb {
+				return 1
+			}
+			return 0
+		})
+		return out
+	}
+
+	candidates := matchPool(roleProviders["spec_review"])
 
 	excluded := slices.Clone(authorFamilies)
 	if securityAudit && !slices.Contains(excluded, "openai") {
 		excluded = append(excluded, "openai")
 	}
 
-	seat, err := runtime.Route(candidates, quota, excluded...)
-	if err != nil {
-		return runtime.Seat{}, fault.New("QUOTA_EMPTY", "No independent eligible Stage 3 reviewer seat has available quota")
+	if seat, err := runtime.Route(candidates, quota, excluded...); err == nil {
+		return seat, nil
 	}
-	return seat, nil
+	if arbiterProviders := roleProviders["arbiter"]; len(arbiterProviders) > 0 {
+		arbiterCandidates := matchPool(arbiterProviders)
+		if seat, err := runtime.Route(arbiterCandidates, quota, excluded...); err == nil {
+			return seat, nil
+		}
+	}
+	return runtime.Seat{}, fault.New("QUOTA_EMPTY", "No independent eligible Stage 3 reviewer seat has available quota")
 }
 
 // ResolveBookQuota merges explicit quota overrides with live subscription/quota signals from book.State.
