@@ -171,6 +171,7 @@ func (n NativeHerdrRPC) Kill(ctx context.Context, address string) error {
 type SandboxSpec struct {
 	Seat             runtime.Seat
 	Repo             string
+	CaseID           string
 	StagedTranscript string
 	StagedPrompt     string
 	TmpHome          string
@@ -200,6 +201,32 @@ func validateSandboxPathBasic(p string) error {
 	return nil
 }
 
+func isDarkfactoryProtectedPath(lc string) bool {
+	for _, cfg := range []string{"/.config/df", "/.config/df3"} {
+		if strings.Contains(lc, cfg+"/") || strings.HasSuffix(lc, cfg) {
+			return true
+		}
+	}
+	for _, stateRoot := range []string{"/.local/state/df-live", "/.local/state/df3-live"} {
+		if strings.HasSuffix(lc, stateRoot) {
+			return true
+		}
+		needle := stateRoot + "/"
+		for off := 0; off < len(lc); {
+			idx := strings.Index(lc[off:], needle)
+			if idx < 0 {
+				break
+			}
+			rest := lc[off+idx+len(needle):]
+			if !strings.HasPrefix(rest, "trees/") {
+				return true
+			}
+			off += idx + len(needle)
+		}
+	}
+	return false
+}
+
 func isSensitiveHostPath(p string) bool {
 	c := filepath.Clean(p)
 	lc := strings.ToLower(c)
@@ -219,7 +246,7 @@ func isSensitiveHostPath(p string) bool {
 	if base == "book.db" || strings.HasPrefix(base, "book.db-") {
 		return true
 	}
-	if strings.Contains(lc, "/.config/df3/") || strings.HasSuffix(lc, "/.config/df3") {
+	if isDarkfactoryProtectedPath(lc) {
 		return true
 	}
 	return false
@@ -240,6 +267,10 @@ func validateExtraROFile(p string) error {
 			return fault.New("SANDBOX_PATHS", "Staged read-only sandbox mount must be a regular file")
 		}
 		if realP, err := filepath.EvalSymlinks(p); err == nil && isSensitiveHostPath(realP) {
+			return fault.New("SANDBOX_PATHS", "Refused sensitive resolved host path in read-only sandbox mount")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if realDir, dErr := filepath.EvalSymlinks(filepath.Dir(p)); dErr == nil && isSensitiveHostPath(filepath.Join(realDir, filepath.Base(p))) {
 			return fault.New("SANDBOX_PATHS", "Refused sensitive resolved host path in read-only sandbox mount")
 		}
 	}
@@ -367,7 +398,7 @@ func isForbiddenAuthTarget(p, hostHome, hostHomeReal string) bool {
 	if base == "book.db" || strings.HasPrefix(base, "book.db-") {
 		return true
 	}
-	if strings.Contains(lc, "/.config/df3/") || strings.HasSuffix(lc, "/.config/df3") {
+	if isDarkfactoryProtectedPath(lc) {
 		return true
 	}
 	return false
@@ -724,7 +755,16 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		"--setenv", "GIT_NO_REPLACE_OBJECTS", "1",
 	)
 	if spec.OutFile != "" {
-		argv = append(argv, "--setenv", "DF3_SPEC_REVIEW_OUT", spec.OutFile)
+		argv = append(argv,
+			"--setenv", "DF_SPEC_REVIEW_OUT", spec.OutFile,
+			"--setenv", "DF3_SPEC_REVIEW_OUT", spec.OutFile,
+		)
+	}
+	if spec.CaseID != "" {
+		argv = append(argv,
+			"--setenv", "DF_SPEC_REVIEW_CASE", spec.CaseID,
+			"--setenv", "DF3_SPEC_REVIEW_CASE", spec.CaseID,
+		)
 	}
 	argv = append(argv, "--")
 	argv = append(argv, inner...)
@@ -734,7 +774,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 var validHerdrNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 var herdrNameSeparatorRe = regexp.MustCompile(`[^a-z0-9]+`)
 
-// Only the terminal name is bounded; df3.run retains the full Book identity.
+// Only the terminal name is bounded; df.run and df3.run retain the full Book identity.
 func herdrTerminalName(runID string) string {
 	if validHerdrNameRe.MatchString(runID) {
 		return runID
@@ -763,6 +803,10 @@ func BuildHerdrRunParams(spaceID, project, caseID, runID, repo, machine, tabTitl
 		"herdr.space": spaceID,
 		"space":       spaceID,
 		"herdr.tab":   tabTitle,
+		"df.role":     "spec_review",
+		"df.project":  project,
+		"df.case":     caseID,
+		"df.run":      runID,
 		"df3.role":    "spec_review",
 		"df3.project": project,
 		"df3.case":    caseID,
@@ -884,7 +928,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	}
 
 	// Stage 0600 transcript and isolated /tmp home in a private 0700 directory under /tmp.
-	stageDir, err := os.MkdirTemp("", "df3-sr-stage-*")
+	stageDir, err := os.MkdirTemp("", "df-sr-stage-*")
 	if err != nil {
 		return ReviewOutput{}, "", fault.Wrap("STAGE_DIR", "Failed to create private staging dir", err)
 	}
@@ -918,6 +962,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	argv, err := BuildSandboxArgv(SandboxSpec{
 		Seat:             req.Seat,
 		Repo:             req.Repo,
+		CaseID:           req.CaseID,
 		StagedTranscript: stagedTranscript,
 		StagedPrompt:     stagedPrompt,
 		TmpHome:          tmpHome,
@@ -939,6 +984,8 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"GIT_TERMINAL_PROMPT":  "0",
 		"GIT_CONFIG_NOSYSTEM":  "1",
 		"GIT_CONFIG_GLOBAL":    "/dev/null",
+		"DF_SPEC_REVIEW_OUT":   outFile,
+		"DF_SPEC_REVIEW_CASE":  req.CaseID,
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
 	}

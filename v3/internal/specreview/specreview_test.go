@@ -1403,7 +1403,9 @@ func TestBwrapMinimalROAuthMountHelperAndRealOSIsolation(t *testing.T) {
 		filepath.Join(devinShareDir, "mcp"),
 		devinConfigDir,
 		filepath.Join(fakeHome, ".ssh"),
+		filepath.Join(fakeHome, ".config", "df"),
 		filepath.Join(fakeHome, ".config", "df3"),
+		filepath.Join(fakeHome, ".local", "state", "df-live"),
 		filepath.Join(fakeHome, ".local", "state", "df3-live"),
 		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "brain", "sess-1"),
 		filepath.Join(fakeHome, ".gemini", "antigravity-cli", "conversations"),
@@ -1424,7 +1426,9 @@ func TestBwrapMinimalROAuthMountHelperAndRealOSIsolation(t *testing.T) {
 	for rel, body := range map[string]string{
 		".ssh/id_ed25519":                               "ssh-fixture\n",
 		".bashrc":                                       "export FIXTURE=1\n",
+		".config/df/fleet-prod.yaml":                    "projects: []\n",
 		".config/df3/fleet-prod.yaml":                   "projects: []\n",
+		".local/state/df-live/book.db":                  "sqlite-fixture\n",
 		".local/state/df3-live/book.db":                 "sqlite-fixture\n",
 		".local/share/devin/mcp/unrelated.json":         "{}\n",
 		".local/share/devin/cli/host-session.db":        "host-session\n",
@@ -1636,8 +1640,12 @@ test ! -e %q
 test ! -e %q
 test ! -e %q
 test ! -e %q
+test ! -e %q
+test ! -e %q
 test "$(devin)" = "devin_SELF_OK"
 `, filepath.Join(fakeHome, ".ssh"), filepath.Join(fakeHome, ".bashrc"),
+			filepath.Join(fakeHome, ".config", "df", "fleet-prod.yaml"),
+			filepath.Join(fakeHome, ".local", "state", "df-live", "book.db"),
 			filepath.Join(fakeHome, ".local", "state", "df3-live", "book.db"),
 			filepath.Join(fakeHome, ".gemini"))
 
@@ -2302,5 +2310,554 @@ func TestResolveBookQuotaAtRespectsNewerInvalidationAndCooldown(t *testing.T) {
 	gotStaticCD := ResolveBookQuota(stCD, seats, fileQ, now)
 	if gotStaticCD["agy/claude-opus-5.5"] != 0 {
 		t.Fatalf("expected active 5m zero cooldown to override static Quota 68 -> 0, got %d", gotStaticCD["agy/claude-opus-5.5"])
+	}
+}
+
+func TestDefaultStoreDirAndCandidateStoreDirs(t *testing.T) {
+	t.Run("fresh_home_uses_df_live", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		got, err := DefaultStoreDir()
+		if err != nil {
+			t.Fatalf("DefaultStoreDir() failed: %v", err)
+		}
+		want := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+		if got != want {
+			t.Fatalf("DefaultStoreDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("legacy_only_home_falls_back_to_df3_live", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		if err := os.MkdirAll(filepath.Join(home, ".local", "state", "df3-live"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := DefaultStoreDir()
+		if err != nil {
+			t.Fatalf("DefaultStoreDir() failed: %v", err)
+		}
+		want := filepath.Join(home, ".local", "state", "df3-live", "spec-reviews")
+		if got != want {
+			t.Fatalf("DefaultStoreDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("canonical_only_home_uses_df_live", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		if err := os.MkdirAll(filepath.Join(home, ".local", "state", "df-live"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := DefaultStoreDir()
+		if err != nil {
+			t.Fatalf("DefaultStoreDir() failed: %v", err)
+		}
+		want := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+		if got != want {
+			t.Fatalf("DefaultStoreDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("both_exist_prefers_df_live", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		for _, dir := range []string{
+			filepath.Join(home, ".local", "state", "df-live"),
+			filepath.Join(home, ".local", "state", "df3-live"),
+		} {
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := DefaultStoreDir()
+		if err != nil {
+			t.Fatalf("DefaultStoreDir() failed: %v", err)
+		}
+		want := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+		if got != want {
+			t.Fatalf("DefaultStoreDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("candidate_store_dirs_order_and_fallback", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		want := []string{
+			filepath.Join(home, ".local", "state", "df-live", "spec-reviews"),
+			filepath.Join(home, ".local", "state", "df3-live", "spec-reviews"),
+		}
+		if got := CandidateStoreDirs(home); !slices.Equal(got, want) {
+			t.Fatalf("CandidateStoreDirs(%q) = %v, want %v", home, got, want)
+		}
+		if got := CandidateStoreDirs(""); !slices.Equal(got, want) {
+			t.Fatalf("CandidateStoreDirs(\"\") = %v, want %v", got, want)
+		}
+		if got := CandidateStoreDirs("relative/home"); len(got) != 0 {
+			t.Fatalf("CandidateStoreDirs(relative) = %v, want empty", got)
+		}
+	})
+}
+
+func TestResolveReviewBundleContinuityAndFailClosed(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+	pktWithTickets, err := ReadPacket(f.repo, f.project, f.specRel, f.planRel, f.tickRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pktNoTickets, err := ReadPacket(f.repo, f.project, f.specRel, f.planRel, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportPayload := []byte(`{"status":"pass","summary":"verified"}` + "\n")
+	caseID := book.SpecReviewCaseID(f.project, f.specRel)
+
+	t.Run("legacy_only_when_both_roots_exist", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := CandidateStoreDirs(home)
+		// df-live store exists and even holds a different round; round 1 lives only in df3-live.
+		if _, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 2, reportPayload); err != nil {
+			t.Fatal(err)
+		}
+		legacyArt, err := WriteArtifacts(roots[1], true, pktWithTickets, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := ResolveReviewBundle(roots, true, legacyArt.ReportRelPath, legacyArt.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		if err != nil {
+			t.Fatalf("ResolveReviewBundle legacy-only failed: %v", err)
+		}
+		if got.StoreRoot != roots[1] || got.ReportAbsPath != legacyArt.ReportAbsPath ||
+			got.SpecSnapPath != legacyArt.SpecSnapPath || got.PlanSnapPath != legacyArt.PlanSnapPath ||
+			got.TicketSnapPath != legacyArt.TicketSnapPath {
+			t.Fatalf("unexpected resolved legacy bundle: %+v", got)
+		}
+	})
+
+	t.Run("identical_complete_in_both_roots_prefers_canonical_df_live", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := CandidateStoreDirs(home)
+		dfArt, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WriteArtifacts(roots[1], true, pktWithTickets, caseID, 1, reportPayload); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveReviewBundle(roots, true, dfArt.ReportRelPath, dfArt.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		if err != nil {
+			t.Fatalf("expected identical bundles across roots to resolve canonical df-live, got: %v", err)
+		}
+		if got.StoreRoot != roots[0] || got.ReportAbsPath != dfArt.ReportAbsPath {
+			t.Fatalf("expected canonical df-live bundle %s, got %+v", roots[0], got)
+		}
+	})
+
+	t.Run("without_tickets_snapshot_and_unexpected_tickets_fails_closed", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := CandidateStoreDirs(home)
+		art, err := WriteArtifacts(roots[0], true, pktNoTickets, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256,
+			pktNoTickets.SpecSHA256, pktNoTickets.PlanSHA256, "")
+		if err != nil {
+			t.Fatalf("ResolveReviewBundle without tickets failed: %v", err)
+		}
+		if got.TicketSnapPath != "" {
+			t.Fatalf("expected empty TicketSnapPath, got %q", got.TicketSnapPath)
+		}
+		// Planting an unexpected tickets.snapshot when ticketsSHA is empty must fail closed.
+		unexpected := filepath.Join(filepath.Dir(art.ReportAbsPath), "tickets.snapshot")
+		if err := os.WriteFile(unexpected, []byte("unexpected\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256,
+			pktNoTickets.SpecSHA256, pktNoTickets.PlanSHA256, "")
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
+
+	t.Run("partial_only_fails_closed", func(t *testing.T) {
+		for _, dropFile := range []string{"report.json", "spec.snapshot", "plan.snapshot", "tickets.snapshot"} {
+			t.Run("missing_"+dropFile, func(t *testing.T) {
+				home, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				roots := CandidateStoreDirs(home)
+				art, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Join(filepath.Dir(art.ReportAbsPath), dropFile)); err != nil {
+					t.Fatal(err)
+				}
+				_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256,
+					pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+				assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+			})
+		}
+	})
+
+	t.Run("partial_in_one_root_and_complete_in_other_fails_closed", func(t *testing.T) {
+		for _, partialRootIdx := range []int{0, 1} {
+			t.Run(fmt.Sprintf("partial_root_%d", partialRootIdx), func(t *testing.T) {
+				home, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				roots := CandidateStoreDirs(home)
+				art0, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				art1, err := WriteArtifacts(roots[1], true, pktWithTickets, caseID, 1, reportPayload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				target := art0
+				if partialRootIdx == 1 {
+					target = art1
+				}
+				if err := os.Remove(target.PlanSnapPath); err != nil {
+					t.Fatal(err)
+				}
+				_, err = ResolveReviewBundle(roots, true, art0.ReportRelPath, art0.ReportSHA256,
+					pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+				assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+			})
+		}
+	})
+
+	t.Run("conflicting_copies_across_roots_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			tamperRoot  int
+			tamperFile  string
+		}{
+			{"df3_tampered_report", 1, "report.json"},
+			{"df_tampered_spec", 0, "spec.snapshot"},
+			{"df3_tampered_plan", 1, "plan.snapshot"},
+			{"df3_tampered_tickets", 1, "tickets.snapshot"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				roots := CandidateStoreDirs(home)
+				art0, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				art1, err := WriteArtifacts(roots[1], true, pktWithTickets, caseID, 1, reportPayload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				target := art0
+				if tc.tamperRoot == 1 {
+					target = art1
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(target.ReportAbsPath), tc.tamperFile), []byte("tampered\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				_, err = ResolveReviewBundle(roots, true, art0.ReportRelPath, art0.ReportSHA256,
+					pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+				assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+			})
+		}
+	})
+
+	t.Run("symlink_escape_and_invalid_inputs_fail_closed", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := CandidateStoreDirs(home)
+		art, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// D-63: /tmp store without allowTemp fails closed STORE_DIR_TMP.
+		_, err = ResolveReviewBundle([]string{"/tmp/df-spec-reviews"}, false, art.ReportRelPath, art.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "STORE_DIR_TMP")
+
+		// Missing required hashes or bad reportRelPath fail closed SPEC_REVIEW_STALE.
+		_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, "", pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256, "", pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256, pktWithTickets.SpecSHA256, "", pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		_, err = ResolveReviewBundle(roots, true, "../escape/report.json", art.ReportSHA256, pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		_, err = ResolveReviewBundle(roots, true, "report.json", art.ReportSHA256, pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+		// Replacing report.json with a symlink to an external file containing identical bytes still fails closed.
+		outside := filepath.Join(t.TempDir(), "report.json")
+		if err := os.WriteFile(outside, reportPayload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(art.ReportAbsPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, art.ReportAbsPath); err != nil {
+			t.Fatal(err)
+		}
+		_, err = ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+		// Missing in all roots fails closed.
+		emptyHome := t.TempDir()
+		_, err = ResolveReviewBundle(CandidateStoreDirs(emptyHome), true, art.ReportRelPath, art.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
+
+	t.Run("symlink_dedup_and_round_dir_symlink_rejected", func(t *testing.T) {
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := CandidateStoreDirs(home)
+		art, err := WriteArtifacts(roots[0], true, pktWithTickets, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Symlink df3-live -> df-live: ResolveReviewBundle deduplicates physical store roots.
+		if err := os.Symlink(filepath.Join(home, ".local", "state", "df-live"), filepath.Join(home, ".local", "state", "df3-live")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveReviewBundle(roots, true, art.ReportRelPath, art.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		if err != nil {
+			t.Fatalf("expected symlink-deduplicated store roots to succeed, got: %v", err)
+		}
+		if got.StoreRoot != roots[0] {
+			t.Fatalf("expected resolved StoreRoot %s, got %s", roots[0], got.StoreRoot)
+		}
+
+		// Intra-store symlinked round directory must fail closed SPEC_REVIEW_STALE.
+		round2Dir := filepath.Join(filepath.Dir(filepath.Dir(art.ReportAbsPath)), "round-2")
+		if err := os.Symlink(filepath.Dir(art.ReportAbsPath), round2Dir); err != nil {
+			t.Fatal(err)
+		}
+		round2Rel := strings.Replace(art.ReportRelPath, "/round-1/", "/round-2/", 1)
+		_, err = ResolveReviewBundle([]string{roots[0]}, true, round2Rel, art.ReportSHA256,
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
+}
+
+func TestSandboxDualEnvLabelsPrefixAndConfigDfGuards(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(root, "repo")
+	stage := filepath.Join(root, "stage")
+	tmpHome := filepath.Join(stage, "home")
+	tmpOut := filepath.Join(stage, "out")
+	for _, d := range []string{repo, stage, tmpHome, tmpOut} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transcript := filepath.Join(stage, "transcript_full.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"step_index":1}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outFile := filepath.Join(tmpOut, "verdict.json")
+
+	// 1. BuildSandboxArgv passes BOTH DF_SPEC_REVIEW_* and DF3_SPEC_REVIEW_* into bwrap --clearenv.
+	argv, err := BuildSandboxArgv(SandboxSpec{
+		Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		Repo:             repo,
+		CaseID:           "case-dual-env-1",
+		StagedTranscript: transcript,
+		TmpHome:          tmpHome,
+		TmpOutDir:        tmpOut,
+		OutFile:          outFile,
+		PromptText:       "review",
+		SkipBinLookup:    true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSandboxArgv failed: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{
+		"--setenv DF_SPEC_REVIEW_OUT " + outFile,
+		"--setenv DF3_SPEC_REVIEW_OUT " + outFile,
+		"--setenv DF_SPEC_REVIEW_CASE case-dual-env-1",
+		"--setenv DF3_SPEC_REVIEW_CASE case-dual-env-1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in bwrap argv, got: %v", want, argv)
+		}
+	}
+
+	// 2. Deny BOTH /.config/df* and /.config/df3* AND /.local/state/df-live / df3-live sensitive files (raw + resolved).
+	cfgDfDir := filepath.Join(root, ".config", "df")
+	cfgDf3Dir := filepath.Join(root, ".config", "df3")
+	stateDfDir := filepath.Join(root, ".local", "state", "df-live")
+	stateDf3Dir := filepath.Join(root, ".local", "state", "df3-live")
+	for _, d := range []string{cfgDfDir, cfgDf3Dir, stateDfDir, stateDf3Dir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgDfFile := filepath.Join(cfgDfDir, "fleet-prod.yaml")
+	cfgDf3File := filepath.Join(cfgDf3Dir, "fleet-prod.yaml")
+	stateDfBook := filepath.Join(stateDfDir, "book.db")
+	stateDfLog := filepath.Join(stateDfDir, "daemon.log")
+	stateDf3Book := filepath.Join(stateDf3Dir, "book.db")
+	for _, p := range []string{cfgDfFile, cfgDf3File, stateDfBook, stateDfLog, stateDf3Book} {
+		if err := os.WriteFile(p, []byte("secret\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Resolved-parent symlink pointing into /.config/df.
+	linkParent := filepath.Join(root, "alias-cfg")
+	if err := os.Symlink(cfgDfDir, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	resolvedViaParent := filepath.Join(linkParent, "fleet-prod.yaml")
+
+	for _, badPath := range []string{
+		cfgDfFile,
+		cfgDf3File,
+		resolvedViaParent,
+		stateDfBook,
+		stateDfLog,
+		stateDf3Book,
+		filepath.Join(stateDfDir, "serve.env"),
+		filepath.Join(stateDf3Dir, "serve.env"),
+	} {
+		_, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			Repo:             repo,
+			StagedTranscript: badPath,
+			TmpHome:          tmpHome,
+			SkipBinLookup:    true,
+		})
+		assertFaultCode(t, err, "SANDBOX_PATHS")
+	}
+	for _, badDir := range []string{cfgDfDir, cfgDf3Dir, stateDfDir, stateDf3Dir} {
+		_, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			Repo:             repo,
+			StagedTranscript: transcript,
+			TmpHome:          tmpHome,
+			TmpOutDir:        badDir,
+			SkipBinLookup:    true,
+		})
+		assertFaultCode(t, err, "SANDBOX_PATHS")
+	}
+
+	// Worktree repos under df-live/trees and df3-live/trees remain valid.
+	for _, treeDir := range []string{
+		filepath.Join(stateDfDir, "trees", "darkfactory", "T101"),
+		filepath.Join(stateDf3Dir, "trees", "darkfactory", "T101"),
+	} {
+		if err := os.MkdirAll(treeDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := BuildSandboxArgv(SandboxSpec{
+			Seat:             runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			Repo:             treeDir,
+			StagedTranscript: transcript,
+			TmpHome:          tmpHome,
+			SkipBinLookup:    true,
+		}); err != nil {
+			t.Fatalf("expected worktree repo %s to be allowed, got: %v", treeDir, err)
+		}
+	}
+
+	// Auth symlink guard blocks /.config/df, /.config/df3, /.local/state/df-live, and /.local/state/df3-live.
+	for _, target := range []string{cfgDfFile, cfgDf3File, stateDfBook, stateDfLog, stateDf3Book} {
+		badHome, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(badHome, ".local", "share", "devin"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(badHome, ".local", "share", "devin", "credentials.toml")); err != nil {
+			t.Fatal(err)
+		}
+		mounts := map[string]string{}
+		mountCLIAuthRO("devin", badHome, badHome, func(string) {}, func(src, dst string) { mounts[dst] = src })
+		if len(mounts) != 0 {
+			t.Fatalf("expected forbidden auth symlink target %s to be blocked, got mounts=%+v", target, mounts)
+		}
+	}
+
+	// 3. BuildHerdrRunParams emits canonical df.* labels alongside compat df3.* labels.
+	params, err := BuildHerdrRunParams("sp-test-01", "darkfactory", "case-dual-1", "sr-run-1", repo, "", "tab", []string{"bwrap"}, nil)
+	if err != nil {
+		t.Fatalf("BuildHerdrRunParams failed: %v", err)
+	}
+	labels := params["labels"].(map[string]string)
+	for k, want := range map[string]string{
+		"df.role":     "spec_review",
+		"df.project":  "darkfactory",
+		"df.case":     "case-dual-1",
+		"df.run":      "sr-run-1",
+		"df3.role":    "spec_review",
+		"df3.project": "darkfactory",
+		"df3.case":    "case-dual-1",
+		"df3.run":     "sr-run-1",
+	} {
+		if labels[k] != want {
+			t.Fatalf("label %q = %q, want %q", k, labels[k], want)
+		}
+	}
+
+	// 4. HerdrExecutor.Execute uses df-sr-stage-* temp prefix and passes dual DF_SPEC_REVIEW_* / DF3_SPEC_REVIEW_* env.
+	rpc := &mockHerdrRPC{
+		writeFile:  true,
+		verdictOut: ReviewOutput{Status: "pass", Summary: "ok"},
+	}
+	execImpl := HerdrExecutor{RPC: rpc, SkipBinLookup: true}
+	if _, _, err := execImpl.Execute(context.Background(), ExecuteRequest{
+		Project:    "darkfactory",
+		CaseID:     "case-dual-2",
+		Round:      1,
+		RunID:      "sr-dual-r1",
+		SpaceID:    "sp-enrolled-123",
+		Repo:       repo,
+		Seat:       runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		Prompt:     "blind review prompt",
+		SessionRaw: []byte(`{"step_index":1,"type":"USER_INPUT"}` + "\n"),
+	}); err != nil {
+		t.Fatalf("HerdrExecutor.Execute failed: %v", err)
+	}
+	env := rpc.runParams["env"].(map[string]string)
+	if env["DF_SPEC_REVIEW_OUT"] == "" || env["DF_SPEC_REVIEW_OUT"] != env["DF3_SPEC_REVIEW_OUT"] {
+		t.Fatalf("expected matching DF_SPEC_REVIEW_OUT and DF3_SPEC_REVIEW_OUT, got env=%+v", env)
+	}
+	if env["DF_SPEC_REVIEW_CASE"] != "case-dual-2" || env["DF3_SPEC_REVIEW_CASE"] != "case-dual-2" {
+		t.Fatalf("expected matching DF_SPEC_REVIEW_CASE and DF3_SPEC_REVIEW_CASE, got env=%+v", env)
+	}
+	stageParentBase := filepath.Base(filepath.Dir(filepath.Dir(env["DF_SPEC_REVIEW_OUT"])))
+	if !strings.HasPrefix(stageParentBase, "df-sr-stage-") {
+		t.Fatalf("expected staging dir prefix df-sr-stage-*, got %q (from %q)", stageParentBase, env["DF_SPEC_REVIEW_OUT"])
 	}
 }
