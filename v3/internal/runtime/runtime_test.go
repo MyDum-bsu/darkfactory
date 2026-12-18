@@ -1692,16 +1692,22 @@ for line in sys.stdin:
 	}
 	j := Job{ID: "df3-envtest", Tree: t.TempDir(), SHA: strings.Repeat("a", 40), BaseBranch: "release/stable"}
 
-	// 1. Existing non-symlink host agent-catalog dir -> exported alongside DF3_BASE_SHA and PiRunnerBin PATH.
+	// 1. Existing non-symlink host agent-catalog dir -> exported alongside DF_*/DF3_* env and PiRunnerBin PATH.
 	env, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
 	if err != nil {
 		t.Fatalf("launchEnv failed: %v", err)
 	}
-	if env["DF3_BASE_SHA"] != j.SHA {
-		t.Fatalf("DF3_BASE_SHA = %q, want %q", env["DF3_BASE_SHA"], j.SHA)
+	if env["DF_RUN_ID"] != j.ID || env["DF3_RUN_ID"] != j.ID {
+		t.Fatalf("RUN_ID mismatch: DF_RUN_ID=%q DF3_RUN_ID=%q want %q", env["DF_RUN_ID"], env["DF3_RUN_ID"], j.ID)
 	}
-	if env["DF3_BASE_BRANCH"] != j.BaseBranch {
-		t.Fatalf("DF3_BASE_BRANCH = %q, want %q", env["DF3_BASE_BRANCH"], j.BaseBranch)
+	if env["DF_RUN_RECEIPT"] != "/tmp/test.sock" || env["DF3_RUN_RECEIPT"] != "/tmp/test.sock" {
+		t.Fatalf("RUN_RECEIPT mismatch: DF_RUN_RECEIPT=%q DF3_RUN_RECEIPT=%q want %q", env["DF_RUN_RECEIPT"], env["DF3_RUN_RECEIPT"], "/tmp/test.sock")
+	}
+	if env["DF_BASE_SHA"] != j.SHA || env["DF3_BASE_SHA"] != j.SHA {
+		t.Fatalf("BASE_SHA mismatch: DF_BASE_SHA=%q DF3_BASE_SHA=%q want %q", env["DF_BASE_SHA"], env["DF3_BASE_SHA"], j.SHA)
+	}
+	if env["DF_BASE_BRANCH"] != j.BaseBranch || env["DF3_BASE_BRANCH"] != j.BaseBranch {
+		t.Fatalf("BASE_BRANCH mismatch: DF_BASE_BRANCH=%q DF3_BASE_BRANCH=%q want %q", env["DF_BASE_BRANCH"], env["DF3_BASE_BRANCH"], j.BaseBranch)
 	}
 	if env["AGENT_CATALOG_ROOT"] != catalogDir {
 		t.Fatalf("AGENT_CATALOG_ROOT = %q, want %q", env["AGENT_CATALOG_ROOT"], catalogDir)
@@ -1728,4 +1734,302 @@ for line in sys.stdin:
 	if got := envSym["AGENT_CATALOG_ROOT"]; got != "" {
 		t.Fatalf("symlinked agent-catalog must not be exported, got %q", got)
 	}
+}
+
+func hasArgSeq(args []string, seq ...string) bool {
+	if len(seq) == 0 || len(args) < len(seq) {
+		return false
+	}
+	for i := 0; i <= len(args)-len(seq); i++ {
+		if slices.Equal(args[i:i+len(seq)], seq) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRuntimeLaunchersDualExportDFAndDF3Env(t *testing.T) {
+	t.Run("core_launchEnv", func(t *testing.T) {
+		binDir := t.TempDir()
+		fakeHC := filepath.Join(binDir, "hc")
+		hcScript := `#!/usr/bin/env python3
+import base64, json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "hello":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}), flush=True)
+    elif req["method"] == "machine.exec":
+        names = "\n".join([
+            "SECRET_KEY",
+            "DF_OWNER_KEY",
+            "DF3_OWNER_KEY",
+            "DF_RUN_PROOF",
+            "DF3_RUN_PROOF",
+            "DF_RUN_ID",
+            "DF3_RUN_ID",
+            "DF_RUN_RECEIPT",
+            "DF3_RUN_RECEIPT",
+            "DF_BASE_SHA",
+            "DF3_BASE_SHA",
+            "DF_BASE_BRANCH",
+            "DF3_BASE_BRANCH",
+            "/usr/bin:/bin",
+        ]) + "\n"
+        out = base64.b64encode(names.encode("ascii")).decode("ascii")
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"code": 0, "stdout": out, "truncated": False}}), flush=True)
+`
+		if err := os.WriteFile(fakeHC, []byte(hcScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+		cfg := Interactive{Home: t.TempDir(), Bin: filepath.Join(binDir, "dfc")}
+		j := Job{
+			ID:         "df3-dualcore",
+			Tree:       t.TempDir(),
+			SHA:        strings.Repeat("b", 40),
+			BaseBranch: "release/v2",
+		}
+		sock := "/tmp/df-dualcore.sock"
+		env, err := launchEnv(t.Context(), cfg, j, sock)
+		if err != nil {
+			t.Fatalf("launchEnv failed: %v", err)
+		}
+
+		wantPairs := []struct {
+			canonical string
+			legacy    string
+			want      string
+		}{
+			{"DF_RUN_ID", "DF3_RUN_ID", j.ID},
+			{"DF_RUN_RECEIPT", "DF3_RUN_RECEIPT", sock},
+			{"DF_BASE_SHA", "DF3_BASE_SHA", j.SHA},
+			{"DF_BASE_BRANCH", "DF3_BASE_BRANCH", j.BaseBranch},
+		}
+		for _, p := range wantPairs {
+			if env[p.canonical] != p.want {
+				t.Errorf("%s = %q, want %q", p.canonical, env[p.canonical], p.want)
+			}
+			if env[p.legacy] != p.want {
+				t.Errorf("%s = %q, want %q", p.legacy, env[p.legacy], p.want)
+			}
+		}
+		for _, scrubbed := range []string{"SECRET_KEY", "DF_OWNER_KEY", "DF3_OWNER_KEY", "DF_RUN_PROOF", "DF3_RUN_PROOF"} {
+			if env[scrubbed] != "" {
+				t.Errorf("inherited %s was not scrubbed: %q", scrubbed, env[scrubbed])
+			}
+		}
+	})
+
+	t.Run("herdr_interact", func(t *testing.T) {
+		g, j := cliJob(t, Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, "worker")
+		j.BaseBranch = "release/herdr"
+		g.Wall = 5 * time.Second
+		g.Idle = 50 * time.Millisecond
+
+		binDir := t.TempDir()
+		capturedPath := filepath.Join(binDir, "terminal-run-params.json")
+		fakeHC := filepath.Join(binDir, "hc")
+		hcScript := `#!/usr/bin/env python3
+import base64, json, os, sys
+captured = ` + fmt.Sprintf("%q", capturedPath) + `
+args = sys.argv[1:]
+if args and args[0] == "connect":
+    for line in sys.stdin:
+        req = json.loads(line)
+        m = req["method"]
+        if m == "hello":
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}), flush=True)
+        elif m == "machine.exec":
+            out = base64.b64encode(b"SECRET_KEY\nDF_RUN_PROOF\nDF3_RUN_PROOF\n/usr/bin:/bin\n").decode("ascii")
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"code": 0, "stdout": out, "truncated": False}}), flush=True)
+        elif m == "terminal.run":
+            with open(captured, "w") as f:
+                json.dump(req["params"], f)
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"address": "tdual1234", "pid": 4242}}), flush=True)
+elif args and args[0] == "get":
+    with open(captured) as f:
+        p = json.load(f)
+    print(json.dumps({
+        "address": "tdual1234",
+        "name": p["name"],
+        "cwd": p["cwd"],
+        "state": "finished",
+        "pid": 4242,
+        "argv": p["argv"],
+        "labels": p["labels"],
+    }), flush=True)
+else:
+    sys.exit(2)
+`
+		if err := os.WriteFile(fakeHC, []byte(hcScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+		tk := ticket{
+			Job:   j,
+			Space: g.Space,
+			Nonce: rand.Text(),
+			Wall:  g.Wall,
+			Idle:  g.Idle,
+		}
+		path := filepath.Join(g.Dir, j.ID)
+		_, err := g.interact(t.Context(), tk, path)
+		if err != nil {
+			t.Fatalf("interact failed: %v", err)
+		}
+
+		raw, err := os.ReadFile(capturedPath)
+		if err != nil {
+			t.Fatalf("read captured terminal.run params: %v", err)
+		}
+		var captured struct {
+			Argv []string          `json:"argv"`
+			Env  map[string]string `json:"env"`
+		}
+		if err := json.Unmarshal(raw, &captured); err != nil {
+			t.Fatalf("unmarshal captured params: %v", err)
+		}
+
+		proof := captured.Env["DF_RUN_PROOF"]
+		if proof == "" {
+			t.Fatal("missing DF_RUN_PROOF in terminal.run env")
+		}
+		if captured.Env["DF3_RUN_PROOF"] != proof {
+			t.Fatalf("DF3_RUN_PROOF != DF_RUN_PROOF (len %d vs %d)", len(captured.Env["DF3_RUN_PROOF"]), len(proof))
+		}
+		for _, arg := range captured.Argv {
+			if strings.Contains(arg, proof) {
+				t.Fatal("DF_RUN_PROOF leaked into terminal.run argv")
+			}
+		}
+		if captured.Env["DF_RUN_ID"] != j.ID || captured.Env["DF3_RUN_ID"] != j.ID {
+			t.Fatalf("RUN_ID mismatch: DF=%q DF3=%q want %q", captured.Env["DF_RUN_ID"], captured.Env["DF3_RUN_ID"], j.ID)
+		}
+		sock := captured.Env["DF_RUN_RECEIPT"]
+		if sock == "" || !filepath.IsAbs(sock) || filepath.Dir(sock) != g.Interactive.Root || captured.Env["DF3_RUN_RECEIPT"] != sock {
+			t.Fatalf("RUN_RECEIPT mismatch: DF=%q DF3=%q want dir %q", sock, captured.Env["DF3_RUN_RECEIPT"], g.Interactive.Root)
+		}
+		if captured.Env["DF_BASE_SHA"] != j.SHA || captured.Env["DF3_BASE_SHA"] != j.SHA {
+			t.Fatalf("BASE_SHA mismatch: DF=%q DF3=%q want %q", captured.Env["DF_BASE_SHA"], captured.Env["DF3_BASE_SHA"], j.SHA)
+		}
+		if captured.Env["DF_BASE_BRANCH"] != j.BaseBranch || captured.Env["DF3_BASE_BRANCH"] != j.BaseBranch {
+			t.Fatalf("BASE_BRANCH mismatch: DF=%q DF3=%q want %q", captured.Env["DF_BASE_BRANCH"], captured.Env["DF3_BASE_BRANCH"], j.BaseBranch)
+		}
+		if captured.Env["SECRET_KEY"] != "" {
+			t.Fatalf("unexpected inherited SECRET_KEY=%q", captured.Env["SECRET_KEY"])
+		}
+	})
+
+	t.Run("docker_check_artifacts", func(t *testing.T) {
+		binDir := t.TempDir()
+		fakeDocker := filepath.Join(binDir, "docker")
+		dockerScript := `#!/bin/sh
+if [ "$1" = "info" ]; then
+    printf '["name=seccomp","name=rootless"]\n'
+    exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(fakeDocker, []byte(dockerScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+		t.Setenv("DOCKER_HOST", "unix:///dev/null")
+
+		tree, sha := repo(t)
+		image := "sha256:" + strings.Repeat("a", 64)
+
+		artifactsDir := filepath.Join(t.TempDir(), "artifacts-run-1")
+		tk := ticket{
+			Job: Job{
+				ID:        "df3-dockerchk",
+				Role:      "check",
+				ReadOnly:  true,
+				Tree:      tree,
+				SHA:       sha,
+				Args:      []string{"command", "true"},
+				Artifacts: artifactsDir,
+			},
+			Image: image,
+			Nonce: "nonce123",
+			Wall:  30 * time.Second,
+		}
+		cmd, err := docker(t.Context(), tk)
+		if err != nil {
+			t.Fatalf("docker() failed: %v", err)
+		}
+		if !hasArgSeq(cmd.Args, "--mount", "type=bind,src="+artifactsDir+",dst=/artifacts") {
+			t.Fatalf("docker args missing artifacts bind mount: %v", cmd.Args)
+		}
+		if !hasArgSeq(cmd.Args, "-e", "DF_ARTIFACTS=/artifacts") {
+			t.Fatalf("docker args missing -e DF_ARTIFACTS=/artifacts: %v", cmd.Args)
+		}
+		if !hasArgSeq(cmd.Args, "-e", "DF3_ARTIFACTS=/artifacts") {
+			t.Fatalf("docker args missing -e DF3_ARTIFACTS=/artifacts: %v", cmd.Args)
+		}
+
+		// Also verify sandbox() dispatches to docker() when Image is set.
+		artifactsViaSandbox := filepath.Join(t.TempDir(), "artifacts-run-2")
+		tk.Job.Artifacts = artifactsViaSandbox
+		cmdViaSandbox, err := sandbox(t.Context(), tk)
+		if err != nil {
+			t.Fatalf("sandbox(docker) failed: %v", err)
+		}
+		if !hasArgSeq(cmdViaSandbox.Args, "-e", "DF_ARTIFACTS=/artifacts") || !hasArgSeq(cmdViaSandbox.Args, "-e", "DF3_ARTIFACTS=/artifacts") {
+			t.Fatalf("sandbox(docker) missing dual ARTIFACTS env: %v", cmdViaSandbox.Args)
+		}
+
+		// Without Artifacts configured, neither env var should be exported.
+		tk.Job.Artifacts = ""
+		cmdNoArt, err := docker(t.Context(), tk)
+		if err != nil {
+			t.Fatalf("docker(no artifacts) failed: %v", err)
+		}
+		if hasArgSeq(cmdNoArt.Args, "-e", "DF_ARTIFACTS=/artifacts") || hasArgSeq(cmdNoArt.Args, "-e", "DF3_ARTIFACTS=/artifacts") {
+			t.Fatalf("docker(no artifacts) unexpectedly exported ARTIFACTS env: %v", cmdNoArt.Args)
+		}
+	})
+
+	t.Run("sandbox_bwrap_check_artifacts", func(t *testing.T) {
+		tree, sha := repo(t)
+		artifactsDir := filepath.Join(t.TempDir(), "artifacts-bwrap-1")
+		tk := ticket{
+			Job: Job{
+				ID:        "df3-bwrapchk",
+				Role:      "check",
+				ReadOnly:  true,
+				Tree:      tree,
+				SHA:       sha,
+				Args:      []string{"command", "true"},
+				Artifacts: artifactsDir,
+			},
+			Nonce: "nonce456",
+			Wall:  30 * time.Second,
+		}
+		cmd, err := sandbox(t.Context(), tk)
+		if err != nil {
+			t.Fatalf("sandbox() failed: %v", err)
+		}
+		if !hasArgSeq(cmd.Args, "--bind", artifactsDir, "/artifacts") {
+			t.Fatalf("sandbox args missing artifacts bind: %v", cmd.Args)
+		}
+		if !hasArgSeq(cmd.Args, "--setenv", "DF_ARTIFACTS", "/artifacts") {
+			t.Fatalf("sandbox args missing --setenv DF_ARTIFACTS /artifacts: %v", cmd.Args)
+		}
+		if !hasArgSeq(cmd.Args, "--setenv", "DF3_ARTIFACTS", "/artifacts") {
+			t.Fatalf("sandbox args missing --setenv DF3_ARTIFACTS /artifacts: %v", cmd.Args)
+		}
+
+		// Without Artifacts configured, neither env var should be exported.
+		tk.Job.Artifacts = ""
+		cmdNoArt, err := sandbox(t.Context(), tk)
+		if err != nil {
+			t.Fatalf("sandbox(no artifacts) failed: %v", err)
+		}
+		if hasArgSeq(cmdNoArt.Args, "--setenv", "DF_ARTIFACTS", "/artifacts") || hasArgSeq(cmdNoArt.Args, "--setenv", "DF3_ARTIFACTS", "/artifacts") {
+			t.Fatalf("sandbox(no artifacts) unexpectedly exported ARTIFACTS env: %v", cmdNoArt.Args)
+		}
+	})
 }

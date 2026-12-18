@@ -403,6 +403,7 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	if err != nil {
 		return Result{}, err
 	}
+	env["DF_RUN_PROOF"] = m.key
 	env["DF3_RUN_PROOF"] = m.key
 	b, err := t.start(ctx, path, env)
 	if err != nil {

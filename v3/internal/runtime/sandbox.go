@@ -62,7 +62,7 @@ func sandbox(ctx context.Context, t ticket) (*exec.Cmd, error) {
 			if os.Mkdir(j.Artifacts, 0700) != nil {
 				return nil, book.ErrDenied
 			}
-			args = append(args, "--bind", j.Artifacts, "/artifacts", "--setenv", "DF3_ARTIFACTS", "/artifacts")
+			args = append(args, "--bind", j.Artifacts, "/artifacts", "--setenv", "DF_ARTIFACTS", "/artifacts", "--setenv", "DF3_ARTIFACTS", "/artifacts")
 		}
 		args = append(args, "--")
 		if j.Args[0] == "command" && len(j.Args) == 2 {

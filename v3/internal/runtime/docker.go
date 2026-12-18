@@ -91,7 +91,7 @@ func docker(ctx context.Context, t ticket) (*exec.Cmd, error) {
 			if strings.ContainsAny(j.Artifacts, ",\n") || os.Mkdir(j.Artifacts, 0700) != nil {
 				return nil, fault.New("L3_DIRECTORY", "Check writable artifact root and unique check ID")
 			}
-			args = append(args, "--mount", "type=bind,src="+j.Artifacts+",dst=/artifacts", "-e", "DF3_ARTIFACTS=/artifacts")
+			args = append(args, "--mount", "type=bind,src="+j.Artifacts+",dst=/artifacts", "-e", "DF_ARTIFACTS=/artifacts", "-e", "DF3_ARTIFACTS=/artifacts")
 		}
 		cmd = append([]string{"/df3", "file-check", j.ID, j.SHA}, j.Args...)
 	} else {

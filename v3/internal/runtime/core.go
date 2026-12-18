@@ -123,6 +123,10 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	}
 	env["PATH"] = path
 	env["HOME"] = cfg.Home
+	env["DF_RUN_ID"] = j.ID
+	env["DF_RUN_RECEIPT"] = socket
+	env["DF_BASE_SHA"] = j.SHA
+	env["DF_BASE_BRANCH"] = j.BaseBranch
 	env["DF3_RUN_ID"] = j.ID
 	env["DF3_RUN_RECEIPT"] = socket
 	env["DF3_BASE_SHA"] = j.SHA
