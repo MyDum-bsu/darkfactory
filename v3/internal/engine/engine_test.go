@@ -195,6 +195,23 @@ func TestPipeline(t *testing.T) {
 			if lab.peak != 2 || s.Tasks["T02"].Rework != 2 || len(s.Proofs) != 2 || !scheduler.Proven(s, s.Tasks["T05"]) {
 				t.Fatalf("trace %v peak %v questions %v tasks %v runs %v", lab.trace, lab.peak, s.Questions, s.Tasks, s.Runs)
 			}
+			for id, task := range s.Tasks {
+				wantBranch := "df/" + id
+				if task.Branch != wantBranch {
+					t.Fatalf("task %s (%s) branch = %q, want %q", id, task.Role, task.Branch, wantBranch)
+				}
+				if got := git("rev-parse", "--verify", "refs/heads/"+wantBranch); got == "" {
+					t.Fatalf("missing git branch %q for task %s", wantBranch, id)
+				}
+			}
+			if len(s.Runs) == 0 {
+				t.Fatalf("expected runs to be recorded")
+			}
+			for id := range s.Runs {
+				if !strings.HasPrefix(id, "df-") || strings.HasPrefix(id, "df3-") {
+					t.Fatalf("new run ID %q does not use canonical df- prefix", id)
+				}
+			}
 			merge := git("log", "--merges", "-1", "--format=%s", s.Tasks["T04"].SHA)
 			if merge != "Integrate dependency T03" {
 				t.Fatalf("unstable integration subject %q", merge)
@@ -266,4 +283,265 @@ func TestDirtyWorkerDiagnostics(t *testing.T) {
 			t.Errorf("%s returned %s %q, err %v", tc.verdict, r.Status, r.Error, err)
 		}
 	}
+}
+
+type legacyCompatAdapter struct{}
+
+func (legacyCompatAdapter) Call(_ context.Context, j runtime.Job) (runtime.Result, error) {
+	r := runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE"}
+	switch j.Role {
+	case "worker":
+		if err := os.WriteFile(filepath.Join(j.Tree, "work.txt"), []byte("done\n"), 0600); err != nil {
+			return r, err
+		}
+		if _, err := runtime.Git(j.Tree, "add", "work.txt"); err != nil {
+			return r, err
+		}
+		if _, err := runtime.Git(j.Tree, "commit", "-m", "legacy task work"); err != nil {
+			return r, err
+		}
+		r.SHA, _ = runtime.Git(j.Tree, "rev-parse", "HEAD")
+	case "check":
+		r.Exit = 0
+		r.Output = "ok"
+	case "critic":
+		r.Verdict = "APPROVE"
+	}
+	return r, nil
+}
+
+func TestBranchAndRunIDNamingPreservesLegacyRecords(t *testing.T) {
+	t.Run("intake_skip_plan_and_teamlead_use_df_branch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			profile  string
+			publish  bool
+			wantRole string
+		}{
+			{name: "quick_worker", profile: book.ProfileQuick, publish: false, wantRole: "worker"},
+			{name: "quick_release", profile: book.ProfileQuick, publish: true, wantRole: "release"},
+			{name: "feature_teamlead", profile: book.ProfileFeature, publish: false, wantRole: "teamlead"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				repo := filepath.Join(root, "repo")
+				if err := os.Mkdir(repo, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+					if _, err := runtime.Git(repo, args...); err != nil {
+						t.Fatal(err)
+					}
+				}
+				baseSHA, err := runtime.Git(repo, "rev-parse", "HEAD")
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := book.Open(filepath.Join(root, "store", "book.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer b.Close()
+				if err := b.Change(0, "seed", func(x *book.Tx) error {
+					x.Put(book.Project{ID: "lab", Slots: 1, Push: tc.publish})
+					// Pre-existing historical task with df3/* branch must remain unchanged.
+					x.Put(book.Task{
+						ID:      "T01",
+						Request: "R0",
+						Project: "lab",
+						Profile: book.ProfileFeature,
+						Title:   "Historical df3 task",
+						Role:    "worker",
+						Status:  "done",
+						Branch:  "df3/T01",
+						Effort:  "high",
+						Max:     2,
+						Created: x.At,
+						SHA:     baseSHA,
+						Release: "not_required",
+					})
+					x.Put(book.Request{
+						ID:       "R1",
+						Project:  "lab",
+						Profile:  tc.profile,
+						Title:    "New intake task",
+						Outcome:  "Verify branch naming",
+						Raw:      "New intake task",
+						Status:   "intake",
+						Priority: 2,
+						Created:  x.At,
+					})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				e := Engine{
+					B: b,
+					Policy: Policy{
+						Project:      "lab",
+						Repo:         repo,
+						Home:         root,
+						Root:         root,
+						Machine:      "lab",
+						Publish:      tc.publish,
+						LastVerified: baseSHA,
+						L1Cmd:        "true",
+						Seats:        []runtime.Seat{agentA, agentB},
+						Limits:       scheduler.Limits{Slots: 1, SlotMiB: 1, FreeMiB: 4},
+					},
+					Adapter:   legacyCompatAdapter{},
+					Transport: &lab{},
+				}
+				if err := e.intake(); err != nil {
+					t.Fatalf("intake failed: %v", err)
+				}
+				s, err := b.View(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := s.Tasks["T01"].Branch; got != "df3/T01" {
+					t.Fatalf("historical task T01 branch changed: got %q, want %q", got, "df3/T01")
+				}
+				gotTask := s.Tasks["T02"]
+				if gotTask.Role != tc.wantRole {
+					t.Fatalf("new task T02 role = %q, want %q", gotTask.Role, tc.wantRole)
+				}
+				if gotTask.Branch != "df/T02" {
+					t.Fatalf("new task T02 branch = %q, want %q", gotTask.Branch, "df/T02")
+				}
+			})
+		}
+	})
+
+	t.Run("historical_df3_task_and_runs_remain_executable_and_readable", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("HOME", root)
+		repo := filepath.Join(root, "repo")
+		if err := os.Mkdir(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+			if _, err := runtime.Git(repo, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		baseSHA, err := runtime.Git(repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := book.Open(filepath.Join(root, "store", "book.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+
+		histSHA := strings.Repeat("a", 40)
+		if err := b.Change(0, "seed_legacy", func(x *book.Tx) error {
+			x.Put(book.Project{ID: "lab", Slots: 1, Push: false})
+			// Historical completed task + historical df3-* runs.
+			x.Put(book.Task{
+				ID:      "T01",
+				Request: "R0",
+				Project: "lab",
+				Profile: book.ProfileQuick,
+				Title:   "Completed historical task",
+				Role:    "worker",
+				Status:  "done",
+				Branch:  "df3/T01",
+				Effort:  "medium",
+				Max:     1,
+				Created: 100,
+				SHA:     histSHA,
+				Release: "not_required",
+			})
+			x.Put(book.Run{ID: "df3-hist-w1", Task: "T01", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "DONE", SHA: histSHA, Start: 1000, End: 1100})
+			x.Put(book.Run{ID: "df3-hist-c1", Task: "T01", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: histSHA, Start: 1100, End: 1200})
+			x.Put(book.Check{ID: "df3-hist-c1", Run: "df3-hist-c1", Path: "test.cjs", SHA: histSHA, Passed: 1, Failed: 0, Exit: 0})
+			x.Put(book.Run{ID: "df3-hist-l2", Task: "T01", Role: "critic", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "APPROVE", SHA: histSHA, Start: 1200, End: 1300})
+
+			// Historical queued task whose branch is already df3/T02 must execute on df3/T02 while minting df-* runs.
+			x.Put(book.Request{ID: "R1", Project: "lab", Profile: book.ProfileQuick, Title: "Queued historical task", Outcome: "Done", Raw: "Queued historical task", Status: "active", Priority: 2, Created: x.At})
+			x.Put(book.Task{
+				ID:      "T02",
+				Request: "R1",
+				Project: "lab",
+				Profile: book.ProfileQuick,
+				Title:   "Queued historical task",
+				Role:    "worker",
+				Status:  "queued",
+				Branch:  "df3/T02",
+				Effort:  "medium",
+				Max:     1,
+				Created: x.At,
+				SHA:     baseSHA,
+				Release: "not_required",
+			})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		e := Engine{
+			B: b,
+			Policy: Policy{
+				Branch:     "main",
+				Project:    "lab",
+				Repo:       repo,
+				Home:       root,
+				Root:       root,
+				Machine:    "lab",
+				TrustCodex: true,
+				L1Cmd:      "true",
+				Seats:      []runtime.Seat{agentA, agentB},
+				Limits: scheduler.Limits{
+					Slots:   1,
+					SlotMiB: 1,
+					FreeMiB: 4,
+					Quota:   map[string]int{key(agentA): 80, key(agentB): 80},
+				},
+			},
+			Adapter: legacyCompatAdapter{},
+		}
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatalf("Tick failed on historical df3/T02 task: %v", err)
+		}
+
+		s, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Tasks["T01"].Branch != "df3/T01" {
+			t.Fatalf("historical task T01 branch = %q, want df3/T01", s.Tasks["T01"].Branch)
+		}
+		if s.Tasks["T02"].Status != "done" || s.Tasks["T02"].Branch != "df3/T02" {
+			t.Fatalf("historical queued task T02 = status:%q branch:%q (questions=%+v runs=%+v), want done / df3/T02", s.Tasks["T02"].Status, s.Tasks["T02"].Branch, s.Questions, s.Runs)
+		}
+		if _, err := runtime.Git(repo, "rev-parse", "--verify", "refs/heads/df3/T02"); err != nil {
+			t.Fatalf("expected historical branch refs/heads/df3/T02 to be created: %v", err)
+		}
+		// Historical df3-* runs remain intact and reconstructGreenProof still validates them.
+		for _, histID := range []string{"df3-hist-w1", "df3-hist-c1", "df3-hist-l2"} {
+			if _, ok := s.Runs[histID]; !ok {
+				t.Fatalf("historical run %q missing from book", histID)
+			}
+		}
+		p, ok := reconstructGreenProof(s, s.Tasks["T01"], baseSHA, baseSHA, "main", []verify.File{{Kind: "node", Path: "test.cjs"}})
+		if !ok || !release.Green(s, p) || p.Worker != "df3-hist-w1" || p.L1 != "df3-hist-c1" || p.L2 != "df3-hist-l2" {
+			t.Fatalf("failed to reconstruct green proof from historical df3-* runs: ok=%v proof=%+v", ok, p)
+		}
+		// Every new run created for T02 must have canonical df- prefix.
+		t2Runs := 0
+		for id, r := range s.Runs {
+			if r.Task != "T02" {
+				continue
+			}
+			t2Runs++
+			if !strings.HasPrefix(id, "df-") || strings.HasPrefix(id, "df3-") {
+				t.Fatalf("new run %q for task T02 must use df- prefix", id)
+			}
+		}
+		if t2Runs == 0 {
+			t.Fatalf("expected new runs to be recorded for T02")
+		}
+	})
 }

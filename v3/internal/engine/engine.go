@@ -266,10 +266,10 @@ func (e *Engine) intake() error {
 					if e.hasWorkerSeat(spec.PreferredWorker) {
 						pref = spec.PreferredWorker
 					}
-					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Preferred: pref, Title: r.Title, Priority: r.Priority, Role: role, Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: spec.WorkerEffort, Max: spec.MaxRework, SHA: main, Release: "unverified"})
+					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Preferred: pref, Title: r.Title, Priority: r.Priority, Role: role, Status: "queued", Created: x.At, Branch: "df/" + id, Effort: spec.WorkerEffort, Max: spec.MaxRework, SHA: main, Release: "unverified"})
 					r.Status = "active"
 				} else {
-					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df3/" + id, Effort: "high", Max: spec.MaxRework, SHA: main, Release: "not_required"})
+					x.Put(book.Task{ID: id, Request: r.ID, Project: r.Project, Profile: spec.Name, Title: r.Title, Priority: r.Priority, Role: "teamlead", Status: "queued", Created: x.At, Branch: "df/" + id, Effort: "high", Max: spec.MaxRework, SHA: main, Release: "not_required"})
 					r.Status = "planning"
 				}
 				x.Put(r)
@@ -624,7 +624,7 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		if ctx.Err() != nil {
 			return r, result, f, ctx.Err()
 		}
-		id := "df3-" + strings.ToLower(rand.Text())
+		id := "df-" + strings.ToLower(rand.Text())
 		effort := a.t.Effort
 		if isReview {
 			effort = spec.CriticEffort
@@ -951,11 +951,11 @@ func (a *attempt) plan(steps []runtime.Step) error {
 			}
 			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
 			ids = append(ids, id)
-			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df3/" + id, Effort: eff, Priority: step.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "not_required"})
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: step.Title, Preferred: key(step.Model), Role: "worker", Deps: deps, Status: "waiting_deps", Branch: "df/" + id, Effort: eff, Priority: step.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "not_required"})
 		}
 		if a.Publish || len(ids) > 1 {
 			id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df3/" + id, Effort: spec.WorkerEffort, Priority: a.t.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "unverified"})
+			x.Put(book.Task{ID: id, Project: a.Project, Request: a.t.Request, Parent: a.t.ID, Profile: spec.Name, Title: "Интеграция", Role: "release", Deps: ids, Status: "waiting_deps", Branch: "df/" + id, Effort: spec.WorkerEffort, Priority: a.t.Priority, Max: spec.MaxRework, Created: x.At, SHA: a.main, Release: "unverified"})
 		} else {
 			only := x.Tasks[ids[0]]
 			only.Release = "unverified"

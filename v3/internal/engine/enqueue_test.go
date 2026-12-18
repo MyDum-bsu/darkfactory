@@ -1070,3 +1070,89 @@ func TestEnqueueSeatKeyRoleProvidersWorkerAdmissionAndDispatch(t *testing.T) {
 		t.Fatalf("dispatch routeWorkerForTask = %+v err=%v, want %+v", gotWorker, err, opus)
 	}
 }
+
+func TestEnqueueBranchNamingAndLegacyPreservation(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+	env.writeRepoFile("docs/tickets.md", []byte("# Tickets\n"))
+
+	// Seed a historical df3/* task in book.db before enqueuing new tasks.
+	if err := env.book.Change(env.now-1000, "seed_legacy", func(x *book.Tx) error {
+		x.Put(book.Task{
+			ID:      "T01",
+			Request: "R0",
+			Project: "demo",
+			Profile: book.ProfileFeature,
+			Title:   "Historical pre-rebrand task",
+			Role:    "worker",
+			Status:  "done",
+			Branch:  "df3/T01",
+			Effort:  "high",
+			Max:     2,
+			Created: x.At,
+			Release: "not_required",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := validNormalPlan()
+	plan.PlanID = "w2r-p1-09-branch-naming"
+	env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+	sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
+
+	res, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:     "docs/plan.json",
+		SpecReviewID: sr.ID,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue failed: %v", err)
+	}
+	if len(res.Tasks) != 3 {
+		t.Fatalf("expected 3 tasks, got %d", len(res.Tasks))
+	}
+
+	st, err := env.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Tasks["T01"].Branch; got != "df3/T01" {
+		t.Fatalf("historical task T01 branch mutated: got %q, want %q", got, "df3/T01")
+	}
+	for _, tk := range res.Tasks {
+		stored, ok := st.Tasks[tk.TaskID]
+		if !ok {
+			t.Fatalf("enqueued task %s missing from book", tk.TaskID)
+		}
+		wantBranch := "df/" + tk.TaskID
+		if stored.Branch != wantBranch {
+			t.Fatalf("enqueued task %s branch = %q, want %q", tk.TaskID, stored.Branch, wantBranch)
+		}
+	}
+
+	// Idempotent replay must preserve both historical df3/* and new df/* branches.
+	replay, err := Enqueue(env.cfg(), EnqueueRequest{
+		PlanFile:     "docs/plan.json",
+		SpecReviewID: sr.ID,
+	})
+	if err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if !replay.Idempotent {
+		t.Fatalf("expected idempotent replay")
+	}
+	stAfter, err := env.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stAfter.Tasks["T01"].Branch; got != "df3/T01" {
+		t.Fatalf("historical task T01 branch changed after replay: got %q", got)
+	}
+	for _, tk := range replay.Tasks {
+		wantBranch := "df/" + tk.TaskID
+		if got := stAfter.Tasks[tk.TaskID].Branch; got != wantBranch {
+			t.Fatalf("replayed task %s branch = %q, want %q", tk.TaskID, got, wantBranch)
+		}
+	}
+}

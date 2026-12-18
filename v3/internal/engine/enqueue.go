@@ -413,7 +413,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 				Effort:            eff,
 				Status:            status,
 				Release:           relState,
-				Branch:            "df3/" + taskID,
+				Branch:            "df/" + taskID,
 				SHA:               mainSHA,
 				Deps:              mappedDeps,
 				Priority:          tk.Priority,

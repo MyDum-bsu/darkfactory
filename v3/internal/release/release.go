@@ -209,7 +209,7 @@ func Record(x *book.Tx, p book.Proof) error {
 		Role:              "recovery",
 		Title:             "Восстановление · " + t.Title,
 		Feedback:          p.Failed,
-		Branch:            "df3/" + id,
+		Branch:            "df/" + id,
 		Effort:            t.Effort,
 		Max:               t.Max,
 		Created:           x.At,

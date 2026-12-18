@@ -334,6 +334,9 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	if rec.ID != "T02" || rec.Role != "recovery" || rec.Parent != "T01" || rec.Status != "queued" {
 		t.Fatalf("expected recovery task T02, got %+v", rec)
 	}
+	if rec.Branch != "df/T02" {
+		t.Fatalf("expected recovery task branch %q, got %q", "df/T02", rec.Branch)
+	}
 	// Verify all 10 inherited fields verbatim.
 	if rec.Profile != parent.Profile ||
 		rec.Stage3Required != parent.Stage3Required ||
@@ -346,5 +349,171 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 		rec.PlanPath != parent.PlanPath ||
 		!slices.Equal(rec.AllowedPaths, parent.AllowedPaths) {
 		t.Fatalf("recovery task did not inherit all 10 fields:\ngot:  %+v\nwant: %+v", rec, parent)
+	}
+}
+
+func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	shaOld := strings.Repeat("1", 40)
+	shaNew := strings.Repeat("2", 40)
+	shaRec := strings.Repeat("3", 40)
+	mainSHA := strings.Repeat("b", 40)
+	manifest := strings.Repeat("c", 64)
+
+	histProof := book.Proof{
+		ID:             "P1",
+		Task:           "T01",
+		Branch:         "main",
+		Main:           mainSHA,
+		Base:           mainSHA,
+		SHA:            shaOld,
+		Worker:         "df3-hist-w1",
+		L1:             "df3-hist-c1",
+		L2:             "df3-hist-l2b",
+		L2Spec:         "df3-hist-l2a",
+		Hygiene:        shaOld,
+		Files:          1,
+		Merge:          shaOld,
+		Push:           shaOld,
+		CI:             shaOld,
+		Deploy:         shaOld,
+		Smoke:          shaOld,
+		At:             1400,
+		AttemptID:      "att-hist",
+		ManifestSHA256: manifest,
+	}
+
+	if err := b.Change(0, "seed_legacy_and_release", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Name: "Demo", Push: true, Slots: 2})
+		x.Put(book.SpecReview{
+			ID: "SR1", Project: "demo", CaseID: "case-1", Round: 1, SpecPath: "docs/spec.md",
+			Profile: book.ProfileFeature, ManifestSHA256: manifest, Status: "pass", OpenFindings: 0, At: 100,
+		})
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Historical recovery", Outcome: "Done", Raw: "Historical recovery", Status: "done", Profile: book.ProfileFeature, Created: 100})
+		x.Put(book.Request{ID: "R2", Project: "demo", Title: "Release rollback", Outcome: "Done", Raw: "Release rollback", Status: "active", Profile: book.ProfileFeature, Created: 200})
+
+		// Historical recovery task with df3/T01 branch and historical df3-* runs + verified proof.
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			Role: "recovery", Status: "done", Branch: "df3/T01", SHA: shaOld, Release: "verified_in_book",
+			Stage3Required: true, RequireSpecReview: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
+		})
+		x.Put(book.Run{ID: "df3-hist-w1", Task: "T01", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: shaOld, Start: 1000, End: 1100, AttemptID: "att-hist", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df3-hist-c1", Task: "T01", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: shaOld, Start: 1100, End: 1200, AttemptID: "att-hist", ManifestSHA256: manifest})
+		x.Put(book.Check{ID: "df3-hist-c1", Run: "df3-hist-c1", Path: "l1_cmd", SHA: shaOld, Passed: 1, Failed: 0, Exit: 0})
+		x.Put(book.Run{ID: "df3-hist-l2b", Task: "T01", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: shaOld, Start: 1200, End: 1300, AttemptID: "att-hist", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df3-hist-l2a", Task: "T01", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: shaOld, Start: 1205, End: 1310, AttemptID: "att-hist", ManifestSHA256: manifest})
+		x.Put(histProof)
+
+		// Historical release task with df3/T02 branch and df3-* runs that fails deploy + rolls back.
+		x.Put(book.Task{
+			ID: "T02", Request: "R2", Project: "demo", Profile: book.ProfileFeature,
+			Role: "release", Title: "Ship v2", Status: "releasing", Branch: "df3/T02", SHA: shaNew, Release: "unverified",
+			Stage3Required: true, RequireSpecReview: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
+		})
+		x.Put(book.Run{ID: "df3-rel-w2", Task: "T02", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: shaNew, Start: 2000, End: 2100, AttemptID: "att-rel", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df3-rel-c2", Task: "T02", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: shaNew, Start: 2100, End: 2200, AttemptID: "att-rel", ManifestSHA256: manifest})
+		x.Put(book.Check{ID: "df3-rel-c2", Run: "df3-rel-c2", Path: "l1_cmd", SHA: shaNew, Passed: 1, Failed: 0, Exit: 0})
+		x.Put(book.Run{ID: "df3-rel-l2b2", Task: "T02", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: shaNew, Start: 2200, End: 2300, AttemptID: "att-rel", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df3-rel-l2a2", Task: "T02", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: shaNew, Start: 2205, End: 2310, AttemptID: "att-rel", ManifestSHA256: manifest})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	failProof := book.Proof{
+		Task:           "T02",
+		Branch:         "main",
+		Main:           mainSHA,
+		Base:           mainSHA,
+		SHA:            shaNew,
+		Worker:         "df3-rel-w2",
+		L1:             "df3-rel-c2",
+		L2:             "df3-rel-l2b2",
+		L2Spec:         "df3-rel-l2a2",
+		Hygiene:        shaNew,
+		Files:          1,
+		Merge:          shaNew,
+		Push:           shaNew,
+		CI:             shaNew,
+		Failed:         "deploy",
+		Rollback:       mainSHA,
+		AttemptID:      "att-rel",
+		ManifestSHA256: manifest,
+	}
+	if err := b.Change(3000, "record_rollback", func(x *book.Tx) error {
+		return Record(x, failProof)
+	}); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+
+	got, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Historical recovery task T01, its df3-* runs, and verified proof P1 remain untouched and valid.
+	if got.Tasks["T01"].Branch != "df3/T01" {
+		t.Fatalf("historical recovery task T01 branch = %q, want df3/T01", got.Tasks["T01"].Branch)
+	}
+	if !Verified(got, got.Proofs["P1"]) {
+		t.Fatalf("historical verified proof P1 with df3-* runs no longer verifies")
+	}
+	// Historical release parent T02 keeps its original df3/T02 branch.
+	if got.Tasks["T02"].Branch != "df3/T02" || got.Tasks["T02"].Status != "failed" {
+		t.Fatalf("historical release task T02 = status:%q branch:%q, want failed / df3/T02", got.Tasks["T02"].Status, got.Tasks["T02"].Branch)
+	}
+	// New rollback recovery task T03 gets canonical df/T03 branch.
+	rec := got.Tasks["T03"]
+	if rec.ID != "T03" || rec.Role != "recovery" || rec.Parent != "T02" || rec.Branch != "df/T03" {
+		t.Fatalf("new recovery task T03 = %+v, want role=recovery parent=T02 branch=df/T03", rec)
+	}
+
+	// Verify the new df/T03 recovery task can be verified with canonical df-* run IDs.
+	if err := b.Change(4000, "verify_recovery_with_df_runs", func(x *book.Tx) error {
+		rec.SHA = shaRec
+		rec.Status = "releasing"
+		x.Put(rec)
+		x.Put(book.Run{ID: "df-rec-w3", Task: "T03", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: shaRec, Start: 3100, End: 3200, AttemptID: "att-rec", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df-rec-c3", Task: "T03", Role: "check", Provider: "local", Model: "go", Status: "ok", Verdict: "DONE", SHA: shaRec, Start: 3200, End: 3300, AttemptID: "att-rec", ManifestSHA256: manifest})
+		x.Put(book.Check{ID: "df-rec-c3", Run: "df-rec-c3", Path: "l1_cmd", SHA: shaRec, Passed: 1, Failed: 0, Exit: 0})
+		x.Put(book.Run{ID: "df-rec-l2b3", Task: "T03", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: shaRec, Start: 3300, End: 3400, AttemptID: "att-rec", ManifestSHA256: manifest})
+		x.Put(book.Run{ID: "df-rec-l2a3", Task: "T03", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: shaRec, Start: 3305, End: 3410, AttemptID: "att-rec", ManifestSHA256: manifest})
+		return Record(x, book.Proof{
+			Task:           "T03",
+			Branch:         "main",
+			Main:           mainSHA,
+			Base:           mainSHA,
+			SHA:            shaRec,
+			Worker:         "df-rec-w3",
+			L1:             "df-rec-c3",
+			L2:             "df-rec-l2b3",
+			L2Spec:         "df-rec-l2a3",
+			Hygiene:        shaRec,
+			Files:          1,
+			Merge:          shaRec,
+			Push:           shaRec,
+			CI:             shaRec,
+			Deploy:         shaRec,
+			Smoke:          shaRec,
+			AttemptID:      "att-rec",
+			ManifestSHA256: manifest,
+		})
+	}); err != nil {
+		t.Fatalf("Record recovery proof with df-* runs failed: %v", err)
+	}
+	finalState, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalState.Tasks["T03"].Status != "done" || finalState.Tasks["T03"].Branch != "df/T03" {
+		t.Fatalf("expected T03 done with branch df/T03, got %+v", finalState.Tasks["T03"])
+	}
+	if !Verified(finalState, finalState.Proofs["P1"]) || !Verified(finalState, finalState.Proofs["P3"]) {
+		t.Fatalf("expected both historical P1 (df3-*) and new P3 (df-*) proofs to verify")
 	}
 }
