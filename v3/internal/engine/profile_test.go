@@ -322,7 +322,7 @@ func TestProfileFeatureAndHeadlessFallback(t *testing.T) {
 		}
 	}
 	s, _ := b.View(0)
-	if s.Requests["R1"].Status != "done" || s.Tasks["T02"].Max != 2 {
+	if s.Requests["R1"].Status != "done" || s.Tasks["T02"].Max != 4 {
 		t.Fatalf("feature request failed: req=%+v tasks=%+v", s.Requests["R1"], s.Tasks)
 	}
 	var workerModes []string
@@ -341,8 +341,8 @@ func TestProfileFeatureAndHeadlessFallback(t *testing.T) {
 	if !slices.Equal(workerModes, []string{runtime.AgyModeInteractivePersist, runtime.AgyModeHeadlessPersist}) {
 		t.Fatalf("expected interactive_persist -> headless_persist fallback, got %v", workerModes)
 	}
-	if criticJob.Seat.Provider != "codex" || criticJob.Seat.Model != "gpt-6.3-astra" || criticJob.Effort != "medium" {
-		t.Fatalf("expected blind cross-family codex/gpt-6.3-astra medium critic, got %+v", criticJob)
+	if criticJob.Seat.Provider != "codex" || criticJob.Seat.Model != "gpt-6.3-astra" || criticJob.Effort != "high" {
+		t.Fatalf("expected blind cross-family codex/gpt-6.3-astra high critic, got %+v", criticJob)
 	}
 	if criticJob.Feedback != "" || len(criticJob.Pool) != 0 || criticJob.AgyMode != "" || criticJob.VerifyCmd != "" {
 		t.Fatalf("engine leaked worker fields to critic job: %+v", criticJob)

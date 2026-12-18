@@ -398,7 +398,8 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 				}
 			}
 
-			secAudit := tk.SecurityAudit || plan.Profile == book.ProfileHardened
+			// Per D-137, SecurityAudit is strictly opt-in via explicit ticket metadata (or offensive harness paths checked by IsSecurityAudit), NOT auto-set on ProfileHardened.
+			secAudit := tk.SecurityAudit
 			urgentIncident := req.FastTrack && reqUrgentID != ""
 
 			task := book.Task{
