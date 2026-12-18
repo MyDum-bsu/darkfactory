@@ -1,0 +1,118 @@
+{
+  "plan_id": "wave2-rebrand-phase1-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Deliver Wave 2-R Phase 1: canonical DF_* env variables with 1-release DF3_* compat fallback, transition-safe l1_cmd for darkfactory, df/T* branches and df-* run IDs (preserving append-only df3/ history), /.config/df & df-live sandbox/store guards, and Control Room + Herdr UI rebrand without '3'/'v3'/'df3'.",
+  "spec_path": "docs/specs/wave2-rebrand-phase1-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2R-P1-01",
+      "title": "W2R-P1-01: Add canonical DF_* env compat layer across CLI/telemetry/checks and transition-safe darkfactory l1_cmd",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-01): (1) Add envCompat(primary, legacy) in v3/cmd/df3/main.go for DF_MINI_ORIGIN, DF_PUBLIC_ORIGIN, DF_TAILSCALE_OWNER, DF_OWNER_KEY, DF_METER_KEYS_FILE, DF_MACHINE_KEYS (with DF3_* fallback) and df-demo- temp prefix; (2) Update v3/cmd/df3/decide.go so run-env guard blocks DF_RUN_ID/DF3_RUN_ID/DF_RUN_RECEIPT/DF3_RUN_RECEIPT, serve.env supports DF_OWNER_KEY and/or DF3_OWNER_KEY (failing closed OWNER_AUTH on duplicate key or conflicting distinct non-empty values), and key file parser strips DF_OWNER_KEY= or DF3_OWNER_KEY=; (3) Update v3/cmd/df3/meter.go, v3/cmd/df3/internal/agent/entry.go (accepting agent/df-agent/df3-agent), v3/internal/telemetry/keys.go (DF_MACHINE_KEYS/DF_MACHINE_KEY + DF3_* compat, fail-closed on conflict), and v3/internal/engine/checks.go (DF_PREVIEW= + DF3_PREVIEW=); (4) Update darkfactory l1_cmd in v3/ops/cutover/fleet-prod.json to select dfc/ or v3/ cleanly; (5) Add unit tests in decide_test.go, cutover_test.go, and guards_test.go; (6) Verify generate-fleet.sh --validate-only and cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/telemetry/... ./internal/engine/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/cmd/df3/main.go",
+        "v3/cmd/df3/decide.go",
+        "v3/cmd/df3/meter.go",
+        "v3/cmd/df3/internal/agent/entry.go",
+        "v3/internal/telemetry/keys.go",
+        "v3/internal/engine/checks.go",
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/cmd/df3/decide_test.go",
+        "v3/cmd/df3/cutover_test.go",
+        "v3/internal/telemetry/guards_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-02",
+      "title": "W2R-P1-02: Dual-export DF_* and DF3_* runtime env, add conflict-checked submit/pi-runner reads, and guard /.config/df",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-02): (1) Export both canonical DF_* and 1-release compat DF3_* in v3/internal/runtime/{core,docker,herdr,sandbox}.go; (2) Add conflict-checked envCompatStrict in v3/internal/runtime/submit.go failing closed when DF_* and DF3_* are both set and disagree; (3) Update ops/bin/pi-runner to strip both DF_RUN_PROOF and DF3_RUN_PROOF, deny both */.config/df* and */.config/df3* output paths, resolve DF_*/DF3_* (failing closed exit 2 on mismatch), pass both DF_* and DF3_* into bwrap, and report df-pi-runner 1.1.0 / df-pi-codex 1.2.0; (4) Add unit tests in runtime_test.go, persist_test.go, and cutover_test.go; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./cmd/df3/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/runtime/core.go",
+        "v3/internal/runtime/docker.go",
+        "v3/internal/runtime/herdr.go",
+        "v3/internal/runtime/sandbox.go",
+        "v3/internal/runtime/submit.go",
+        "ops/bin/pi-runner",
+        "v3/internal/runtime/runtime_test.go",
+        "v3/internal/runtime/persist_test.go",
+        "v3/cmd/df3/cutover_test.go"
+      ],
+      "deps": [
+        "W2R-P1-01"
+      ],
+      "priority": 2,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-03",
+      "title": "W2R-P1-03: Switch new task branches to df/T* and run IDs to df-*, add df-live store default and /.config/df Stage 3 sandbox guard",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-03): (1) Update v3/internal/engine/{engine,enqueue}.go so new tasks use branch 'df/' + id and new runs use 'df-' + nonce while keeping historical df3/T* and df3-* records fully readable, and trust spec-reviews roots under both .local/state/df-live and .local/state/df3-live; (2) Update v3/internal/specreview/manifest.go DefaultStoreDir() to prefer .local/state/df-live/spec-reviews when df-live exists or df3-live does not, falling back to df3-live only pre-migration; (3) Update v3/internal/specreview/sandbox.go to deny both /.config/df and /.config/df3, pass both DF_SPEC_REVIEW_* and DF3_SPEC_REVIEW_*, emit df.* labels alongside compat df3.*, and use df-sr-stage-* temp prefix; (4) Add unit tests in enqueue_test.go, engine_test.go, and specreview_test.go; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/specreview/... pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/engine.go",
+        "v3/internal/engine/enqueue.go",
+        "v3/internal/specreview/manifest.go",
+        "v3/internal/specreview/sandbox.go",
+        "v3/internal/engine/enqueue_test.go",
+        "v3/internal/engine/engine_test.go",
+        "v3/internal/specreview/specreview_test.go"
+      ],
+      "deps": [
+        "W2R-P1-02"
+      ],
+      "priority": 3,
+      "stack": "go",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-04",
+      "title": "W2R-P1-04: Rebrand Control Room Web UI (v3/web) and switch web tests to dfc and DF_* env",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-04): (1) Set package.json name to df-observatory; (2) Update v3/web/src/main.tsx visible copy from DF3_OWNER_KEY to DF_OWNER_KEY and store token in df_owner_key with transparent fallback read from legacy df3_owner_key; (3) Update v3/web/src/panels.tsx hint to dfc meter and v3/web/src/style.css df3Spin -> dfSpin; (4) Update playwright.config.ts, e2e/visual.spec.tsx, tests/smoke.mjs, and tests/meter.mjs to invoke bin/dfc with DF_* env vars (keeping DF3_TEST_KEY/DF3_SOAK fallback); (5) Verify cd v3 && make build && cd web && npx --no-install tsc --noEmit && node --test checks/*.test.mjs && npm test && npm run e2e && cd .. && make smoke pass with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/web/package.json",
+        "v3/web/src/main.tsx",
+        "v3/web/src/panels.tsx",
+        "v3/web/src/style.css",
+        "v3/web/playwright.config.ts",
+        "v3/web/e2e/visual.spec.tsx",
+        "v3/web/tests/smoke.mjs",
+        "v3/web/tests/meter.mjs"
+      ],
+      "deps": [
+        "W2R-P1-01"
+      ],
+      "priority": 4,
+      "stack": "ts",
+      "field": "bluefield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-05",
+      "title": "W2R-P1-05: Rebrand Herdr Panel UI and deployer with dual df-live/df3-live and DF_*/DF3_* compat",
+      "dod": "Per docs/specs/wave2-rebrand-phase1-spec.md (W2R-P1-05): (1) Update ops/herdr/app/mods/factory-map/df3-model.js with primary DF_BOOK_REL/DF_SERVE_ENV_REL/DF_BIN_REL (.local/state/df-live/*, .local/bin/dfc) retaining DF3_* exports, and update POSIX sh helpers (zero escaped single quotes!) to prefer df-live/dfc/DF_* with fallback to df3-live/df3/DF3_*; (2) Remove visible 'df3'/'v3' UI copy in df3-view.js, main.js, and df-status/main.js (showing Darkfactory/Book and DF_PUBLIC_ORIGIN while keeping internal keys compatible with herdr-map-v4.test.mjs); (3) Add canonical --df-web-url alongside compat --df3-web-url in ops/herdr/deploy-herdr.mjs (fail-closed on conflicting values); (4) Update herdr-df3-panel.test.mjs, herdr-ops.test.mjs, and df-status.test.mjs and verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "allowed_paths": [
+        "ops/herdr/app/mods/factory-map/df3-model.js",
+        "ops/herdr/app/mods/factory-map/df3-view.js",
+        "ops/herdr/app/mods/factory-map/main.js",
+        "ops/herdr/app/mods/df-status/main.js",
+        "ops/herdr/deploy-herdr.mjs",
+        "ops/herdr/herdr-df3-panel.test.mjs",
+        "ops/herdr/herdr-ops.test.mjs",
+        "ops/herdr/df-status.test.mjs"
+      ],
+      "deps": [
+        "W2R-P1-01"
+      ],
+      "priority": 5,
+      "stack": "js",
+      "field": "bluefield",
+      "review_mode": "dual"
+    }
+  ]
+}
