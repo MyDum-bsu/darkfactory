@@ -9,6 +9,7 @@ import (
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
+	"df3/internal/specreview"
 	"df3/internal/verify"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,7 @@ type Policy struct {
 	Files                                                                 []verify.File
 	Limits                                                                scheduler.Limits
 	Publish, TrustCodex, Defaults                                         bool
+	AllowTempStoreTest                                                    bool `yaml:"-"`
 	CapMicro                                                              int
 }
 type Engine struct {
@@ -516,48 +518,61 @@ type callOpts struct {
 	forSpecCritic      bool
 }
 
-func (a *attempt) loadSpecReviewContext(s book.State) {
+func (e *Engine) specReviewStoreRoots() []string {
+	var roots []string
+	var homeClean string
+	if strings.TrimSpace(e.Home) != "" {
+		homeClean = filepath.Clean(strings.TrimSpace(e.Home))
+		roots = append(roots, specreview.CandidateStoreDirs(homeClean)...)
+	}
+	if userHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(userHome) != "" {
+		userHomeClean := filepath.Clean(strings.TrimSpace(userHome))
+		if userHomeClean != homeClean {
+			roots = append(roots, specreview.CandidateStoreDirs(userHomeClean)...)
+		}
+	}
+	return roots
+}
+
+func (a *attempt) loadSpecReviewContext(s book.State) error {
+	a.manifestSHA256 = ""
+	a.specSnapshotPath = ""
+	a.planSnapshotPath = ""
+
 	srID := a.t.SpecReviewID
 	if srID == "" && a.t.Role == "recovery" && a.t.Parent != "" {
 		srID = s.Tasks[a.t.Parent].SpecReviewID
 	}
+	requireSpecCritic := a.t.Role != "teamlead" && book.ResolveReviewPolicy(a.t).RequireSpecCritic
 	if srID == "" {
-		return
+		if requireSpecCritic {
+			return fault.New("SPEC_REVIEW_STALE", "Stage 5A spec_critic requires a bound SpecReview")
+		}
+		return nil
 	}
 	sr, ok := s.SpecReviews[srID]
 	if !ok || sr.ID == "" {
-		return
+		return fault.New("SPEC_REVIEW_STALE", "Referenced SpecReview does not exist in Book")
+	}
+	if (sr.TicketsPath != "") != (strings.TrimSpace(sr.TicketsSHA256) != "") {
+		return fault.New("SPEC_REVIEW_STALE", "SpecReview tickets metadata is inconsistent")
 	}
 	a.manifestSHA256 = sr.ManifestSHA256
-	relDir := ""
-	if sr.ReportRelPath != "" {
-		relDir = filepath.Dir(filepath.FromSlash(sr.ReportRelPath))
-	} else if sr.Project != "" && sr.CaseID != "" && sr.Round >= 1 {
-		relDir = filepath.Join(sr.Project, sr.CaseID, fmt.Sprintf("round-%d", sr.Round))
+	bundle, err := specreview.ResolveReviewBundle(
+		a.specReviewStoreRoots(),
+		a.AllowTempStoreTest,
+		sr.ReportRelPath,
+		sr.ReportSHA256,
+		sr.SpecSHA256,
+		sr.PlanSHA256,
+		sr.TicketsSHA256,
+	)
+	if err != nil {
+		return err
 	}
-	if relDir == "" || relDir == "." {
-		return
-	}
-	var roots []string
-	if a.Home != "" {
-		roots = append(roots, filepath.Join(a.Home, ".local", "state", "df3-live", "spec-reviews"))
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" && home != a.Home {
-		roots = append(roots, filepath.Join(home, ".local", "state", "df3-live", "spec-reviews"))
-	}
-	for _, root := range roots {
-		specPath := filepath.Join(root, relDir, "spec.snapshot")
-		if info, err := os.Stat(specPath); err == nil && info.Mode().IsRegular() {
-			a.specSnapshotPath = specPath
-		}
-		planPath := filepath.Join(root, relDir, "plan.snapshot")
-		if info, err := os.Stat(planPath); err == nil && info.Mode().IsRegular() {
-			a.planSnapshotPath = planPath
-		}
-		if a.specSnapshotPath != "" || a.planSnapshotPath != "" {
-			break
-		}
-	}
+	a.specSnapshotPath = bundle.SpecSnapPath
+	a.planSnapshotPath = bundle.PlanSnapPath
+	return nil
 }
 
 func (a *attempt) call(role string, file *verify.File, except ...string) (book.Run, runtime.Result, book.Check, error) {
@@ -1167,7 +1182,9 @@ func (a *attempt) execute(s book.State) error {
 	if err := a.prepare(s); err != nil {
 		return err
 	}
-	a.loadSpecReviewContext(s)
+	if err := a.loadSpecReviewContext(s); err != nil {
+		return err
+	}
 	if a.t.Role == "teamlead" {
 		r, out, _, err := a.call("teamlead", nil)
 		if err != nil {
@@ -1262,6 +1279,9 @@ func (a *attempt) execute(s book.State) error {
 			return fault.New("REVIEW_UNRESOLVED", "No independent approval. Check critic and arbiter findings")
 		}
 	} else {
+		if err := a.loadSpecReviewContext(s); err != nil {
+			return err
+		}
 		q := a.quota()
 		seat5B, err5B := a.routeReviewForTask("critic", a.t, a.reviewDiff, q, w.Family)
 		if err5B != nil {

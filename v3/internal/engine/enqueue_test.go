@@ -1156,3 +1156,184 @@ func TestEnqueueBranchNamingAndLegacyPreservation(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueueReviewBundleContinuityAndFailClosed(t *testing.T) {
+	setupCandidateCase := func(t *testing.T, planID string, withTickets bool) (*enqueueTestEnv, string, specreview.Packet, string, []byte, book.SpecReview, string, string) {
+		t.Helper()
+		env := newEnqueueTestEnv(t)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dfStore := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+		df3Store := filepath.Join(home, ".local", "state", "df3-live", "spec-reviews")
+		if err := os.MkdirAll(dfStore, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(df3Store, 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		env.writeRepoFile("docs/spec.md", []byte("# Unified Bundle Spec\n"))
+		ticketsPath := ""
+		if withTickets {
+			ticketsPath = "docs/tickets.md"
+			env.writeRepoFile(ticketsPath, []byte("# Unified Tickets\n"))
+		}
+		plan := validNormalPlan()
+		plan.PlanID = planID
+		plan.Tickets = plan.Tickets[:1]
+		plan.TicketsPath = ticketsPath
+		planRel := "docs/plan-" + planID + ".json"
+		env.writeRepoFile(planRel, marshalPlan(t, plan))
+
+		pkt, err := specreview.ReadPacket(env.repo, "demo", "docs/spec.md", planRel, ticketsPath)
+		if err != nil {
+			t.Fatalf("ReadPacket: %v", err)
+		}
+		caseID := book.SpecReviewCaseID("demo", pkt.SpecPath)
+		reportPayload := []byte(fmt.Sprintf(`{"case_id":%q,"round":1,"status":"pass"}`, caseID))
+
+		storedLegacy, err := specreview.WriteArtifacts(df3Store, true, pkt, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatalf("WriteArtifacts(df3Store): %v", err)
+		}
+
+		var committed book.SpecReview
+		if err := env.book.Change(0, "spec_review", func(x *book.Tx) error {
+			var rErr error
+			committed, rErr = x.RecordSpecReview(book.SpecReview{
+				CaseID:         caseID,
+				Project:        "demo",
+				Round:          1,
+				SpecPath:       pkt.SpecPath,
+				PlanPath:       pkt.PlanPath,
+				TicketsPath:    pkt.TicketsPath,
+				Profile:        book.ProfileFeature,
+				SpecSHA256:     pkt.SpecSHA256,
+				PlanSHA256:     pkt.PlanSHA256,
+				TicketsSHA256:  pkt.TicketsSHA256,
+				ManifestSHA256: pkt.ManifestSHA256,
+				ReportRelPath:  storedLegacy.ReportRelPath,
+				ReportSHA256:   storedLegacy.ReportSHA256,
+				Status:         "pass",
+				OpenFindings:   0,
+				Summary:        "blind review",
+			})
+			return rErr
+		}); err != nil {
+			t.Fatalf("RecordSpecReview: %v", err)
+		}
+		return env, planRel, pkt, caseID, reportPayload, committed, dfStore, df3Store
+	}
+
+	t.Run("legacy_only_df3_live_succeeds_when_both_roots_exist", func(t *testing.T) {
+		env, planRel, _, _, _, sr, dfStore, _ := setupCandidateCase(t, "w2r-p1-10-legacy", true)
+		// Populate an unrelated round in df-live so df-live is non-empty.
+		unrelated := filepath.Join(dfStore, "demo", "other-case", "round-1")
+		if err := os.MkdirAll(unrelated, 0700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := env.cfg()
+		cfg.StoreDir = "" // Use CandidateStoreDirs(HOME)
+		res, err := Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		if err != nil {
+			t.Fatalf("expected legacy-only df3-live bundle to succeed when both roots exist, got %v", err)
+		}
+		if len(res.Tasks) != 1 || res.SpecReviewID != sr.ID {
+			t.Fatalf("unexpected enqueue result: %+v", res)
+		}
+	})
+
+	t.Run("canonical_df_live_and_identical_both_roots_succeed", func(t *testing.T) {
+		env, planRel, pkt, caseID, reportPayload, sr, dfStore, _ := setupCandidateCase(t, "w2r-p1-10-both-identical", false)
+		if _, err := specreview.WriteArtifacts(dfStore, true, pkt, caseID, 1, reportPayload); err != nil {
+			t.Fatalf("WriteArtifacts(dfStore): %v", err)
+		}
+		cfg := env.cfg()
+		cfg.StoreDir = ""
+		res, err := Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		if err != nil {
+			t.Fatalf("expected identical complete copies in df-live and df3-live to succeed, got %v", err)
+		}
+		if len(res.Tasks) != 1 {
+			t.Fatalf("unexpected enqueue result: %+v", res)
+		}
+	})
+
+	t.Run("partial_copy_in_df_live_fails_closed_even_when_df3_live_complete", func(t *testing.T) {
+		env, planRel, pkt, caseID, reportPayload, sr, dfStore, _ := setupCandidateCase(t, "w2r-p1-10-partial", false)
+		dfArt, err := specreview.WriteArtifacts(dfStore, true, pkt, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatalf("WriteArtifacts(dfStore): %v", err)
+		}
+		if err := os.Remove(dfArt.PlanSnapPath); err != nil {
+			t.Fatal(err)
+		}
+		cfg := env.cfg()
+		cfg.StoreDir = ""
+		beforeCount, _ := env.book.Count()
+		_, err = Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		afterCount, _ := env.book.Count()
+		if afterCount != beforeCount {
+			t.Fatalf("expected zero partial writes on partial bundle failure, got %d -> %d", beforeCount, afterCount)
+		}
+	})
+
+	t.Run("conflicting_copy_across_df_live_and_df3_live_fails_closed", func(t *testing.T) {
+		env, planRel, pkt, caseID, reportPayload, sr, dfStore, _ := setupCandidateCase(t, "w2r-p1-10-conflict", false)
+		dfArt, err := specreview.WriteArtifacts(dfStore, true, pkt, caseID, 1, reportPayload)
+		if err != nil {
+			t.Fatalf("WriteArtifacts(dfStore): %v", err)
+		}
+		if err := os.WriteFile(dfArt.SpecSnapPath, []byte("# Conflicting Spec Copy\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := env.cfg()
+		cfg.StoreDir = ""
+		beforeCount, _ := env.book.Count()
+		_, err = Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+		afterCount, _ := env.book.Count()
+		if afterCount != beforeCount {
+			t.Fatalf("expected zero partial writes on conflicting bundle failure, got %d -> %d", beforeCount, afterCount)
+		}
+	})
+
+	t.Run("explicit_store_dir_rejects_missing_or_tampered_snapshots", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		plan := validNormalPlan()
+		plan.PlanID = "w2r-p1-10-explicit"
+		plan.Tickets = plan.Tickets[:1]
+		env.writeRepoFile("docs/spec.md", []byte("# Explicit Spec\n"))
+		env.writeRepoFile("docs/tickets.md", []byte("# Explicit Tickets\n"))
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		sr, reportAbs := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
+		roundDir := filepath.Dir(reportAbs)
+
+		// Tamper tickets.snapshot while report.json remains valid -> SPEC_REVIEW_STALE.
+		if err := os.WriteFile(filepath.Join(roundDir, "tickets.snapshot"), []byte("# Tampered Tickets\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+
+		// Restore tickets.snapshot, delete spec.snapshot -> SPEC_REVIEW_STALE.
+		if err := os.WriteFile(filepath.Join(roundDir, "tickets.snapshot"), []byte("# Explicit Tickets\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(roundDir, "spec.snapshot")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
+
+	t.Run("production_disallows_tmp_candidate_store", func(t *testing.T) {
+		env, planRel, _, _, _, sr, _, _ := setupCandidateCase(t, "w2r-p1-10-notmp", false)
+		cfg := env.cfg()
+		cfg.StoreDir = ""
+		cfg.AllowTempStoreTest = false
+		_, err := Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		assertFaultCode(t, err, "STORE_DIR_TMP")
+	})
+}

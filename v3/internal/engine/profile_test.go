@@ -174,9 +174,10 @@ func makeProfileEngine(root, base string, b *book.Book, h *profileHarness, publi
 			Root:         root,
 			Machine:      "cloud-worker",
 			LastVerified: base,
-			TrustCodex:   true,
-			Publish:      publish,
-			AgyMode:      runtime.AgyModeInteractivePersist,
+			TrustCodex:         true,
+			Publish:            publish,
+			AllowTempStoreTest: true,
+			AgyMode:            runtime.AgyModeInteractivePersist,
 			AgyFallback:  true,
 			L1Cmd:        "true",
 			Scope:        []string{"README.md", "docs/", "src/"},
@@ -598,11 +599,26 @@ func TestStage3CutoverGatePortfolioDispatchSchedulerAndExecute(t *testing.T) {
 
 	// 5. Post-cutover task WITH a valid passing Stage 3 SpecReview executes cleanly end-to-end
 	//    through Portfolio.dispatch -> scheduler.Rank/Tick -> engine.work/execute.
+	t.Setenv("HOME", root)
+	storeDir := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+	storedSR1, specSHA1, planSHA1, _ := writeTestSpecReviewBundle(
+		t,
+		storeDir,
+		"demo",
+		"case-demo-1",
+		1,
+		[]byte("# Approved Spec\n"),
+		[]byte(`{"plan_id":"demo-approved-1"}`),
+		nil,
+		[]byte(`{"case_id":"case-demo-1","round":1,"status":"pass"}`),
+	)
 	if err := b.Change(0, "seed_passed_stage3", func(x *book.Tx) error {
 		x.Put(book.SpecReview{
 			ID: "SR1", Project: "demo", CaseID: "case-demo-1", Round: 1,
-			SpecPath: "docs/spec.md", Profile: book.ProfileFeature,
+			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
+			SpecSHA256: specSHA1, PlanSHA256: planSHA1,
 			Status: "pass", OpenFindings: 0, ManifestSHA256: strings.Repeat("a", 64),
+			ReportRelPath: storedSR1.ReportRelPath, ReportSHA256: storedSR1.ReportSHA256,
 			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
 			AuthorFamilies: []string{"google"}, At: x.At,
 		})
@@ -700,11 +716,26 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	}
 
 	// Seed a post-cutover release task with a valid passing Stage 3 SpecReview.
+	t.Setenv("HOME", root)
+	recStoreDir := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+	recStored, recSpecSHA, recPlanSHA, _ := writeTestSpecReviewBundle(
+		t,
+		recStoreDir,
+		"demo",
+		"case-demo-rec",
+		1,
+		[]byte("# Recovery Release Spec\n"),
+		[]byte(`{"plan_id":"demo-rec-1"}`),
+		nil,
+		[]byte(`{"case_id":"case-demo-rec","round":1,"status":"pass"}`),
+	)
 	if err := b.Change(0, "seed_post_cutover_release", func(x *book.Tx) error {
 		x.Put(book.SpecReview{
 			ID: "SR1", Project: "demo", CaseID: "case-demo-rec", Round: 1,
-			SpecPath: "docs/spec.md", Profile: book.ProfileFeature,
+			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
+			SpecSHA256: recSpecSHA, PlanSHA256: recPlanSHA,
 			Status: "pass", OpenFindings: 0, ManifestSHA256: strings.Repeat("b", 64),
+			ReportRelPath: recStored.ReportRelPath, ReportSHA256: recStored.ReportSHA256,
 			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
 			AuthorFamilies: []string{"google"}, At: x.At,
 		})

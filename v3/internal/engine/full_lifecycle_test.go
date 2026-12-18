@@ -513,13 +513,28 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	}
 	defer b.Close()
 
+	t.Setenv("HOME", root)
 	manifest := strings.Repeat("d", 64)
+	storeDir := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+	stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(
+		t,
+		storeDir,
+		"lab",
+		"case-lab-1",
+		1,
+		[]byte("# Lab Dual Release Spec\n"),
+		[]byte(`{"plan_id":"lab-dual-1"}`),
+		nil,
+		[]byte(`{"case_id":"case-lab-1","round":1,"status":"pass"}`),
+	)
 	if err := b.Change(0, "seed_dual_lifecycle", func(x *book.Tx) error {
 		x.Put(book.Project{ID: "lab", Name: "Lab", Rank: 1, Slots: 2, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
 		x.Put(book.SpecReview{
 			ID: "SR1", Project: "lab", CaseID: "case-lab-1", Round: 1,
 			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
-			ManifestSHA256: manifest, Status: "pass", OpenFindings: 0,
+			SpecSHA256: specSHA, PlanSHA256: planSHA,
+			ManifestSHA256: manifest, ReportRelPath: stored.ReportRelPath, ReportSHA256: stored.ReportSHA256,
+			Status: "pass", OpenFindings: 0,
 			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
 			AuthorFamilies: []string{"google"}, At: x.At,
 		})
@@ -548,6 +563,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 		Policy: Policy{
 			Branch: "main", Project: "lab", Repo: repo, Home: root, Root: treesRoot,
 			Machine: "cloud-worker", LastVerified: baseSHA, TrustCodex: true, Publish: true,
+			AllowTempStoreTest: true,
 			Stage3CutoverAt: 1000, L1Cmd: "true", Scope: []string{"src/"},
 			Seats: []runtime.Seat{
 				{Provider: "agy", Family: "google", Model: "gemini-4-neon"},

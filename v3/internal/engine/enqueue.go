@@ -245,6 +245,15 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 		}
 	}
 
+	var specSHA, ticketsSHA string
+	if !req.FastTrack {
+		specSHA = sha256Hex(specBytes)
+	}
+	planSHA := sha256Hex(planBytes)
+	if validated.ticketsPath != "" {
+		ticketsSHA = sha256Hex(ticketsBytes)
+	}
+
 	manifestSHA := specreview.ComputeManifestSHA256(
 		project,
 		validated.specPath,
@@ -298,7 +307,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 		now := nowFn()
 
 		if !req.FastTrack {
-			if err := verifySpecReviewBinding(x.State, cfg, project, reqSpecReviewID, validated.specPath, planRelPath, validated.ticketsPath, plan.Profile, manifestSHA); err != nil {
+			if err := verifySpecReviewBinding(x.State, cfg, project, reqSpecReviewID, validated.specPath, planRelPath, validated.ticketsPath, plan.Profile, manifestSHA, specSHA, planSHA, ticketsSHA); err != nil {
 				return err
 			}
 		} else if reqUrgentID != "" {
@@ -784,7 +793,7 @@ func readRegularFile(path, code string) ([]byte, error) {
 func verifySpecReviewBinding(
 	s book.State,
 	cfg EnqueueConfig,
-	project, specReviewID, specPath, planRelPath, ticketsPath, profile, manifestSHA string,
+	project, specReviewID, specPath, planRelPath, ticketsPath, profile, manifestSHA, specSHA, planSHA, ticketsSHA string,
 ) error {
 	sr, ok := s.SpecReviews[specReviewID]
 	if !ok || sr.ID == "" {
@@ -811,49 +820,32 @@ func verifySpecReviewBinding(
 	if sr.ManifestSHA256 == "" || sr.ManifestSHA256 != manifestSHA {
 		return fault.New("SPEC_REVIEW_STALE", "Recomputed ManifestSHA256 does not match SpecReview")
 	}
-	if err := verifyPermanentReport(cfg.StoreDir, cfg.AllowTempStoreTest, sr.ReportRelPath, sr.ReportSHA256); err != nil {
+	if sr.SpecSHA256 != specSHA || sr.PlanSHA256 != planSHA || sr.TicketsSHA256 != ticketsSHA {
+		return fault.New("SPEC_REVIEW_STALE", "Recomputed artifact SHA-256 hashes do not match SpecReview")
+	}
+	if err := verifyPermanentReport(cfg.StoreDir, cfg.AllowTempStoreTest, sr); err != nil {
 		return err
 	}
 	return nil
 }
 
-func verifyPermanentReport(storeDir string, allowTemp bool, reportRelPath, expectedSHA string) error {
-	cleanRel, ok := book.CleanRepoRelPath(reportRelPath)
-	if !ok || strings.TrimSpace(expectedSHA) == "" {
-		return fault.New("SPEC_REVIEW_STALE", "SpecReview is missing permanent report metadata")
+func verifyPermanentReport(storeDir string, allowTemp bool, sr book.SpecReview) error {
+	var roots []string
+	if strings.TrimSpace(storeDir) != "" {
+		roots = []string{storeDir}
+	} else {
+		roots = specreview.CandidateStoreDirs("")
 	}
-	if strings.TrimSpace(storeDir) == "" {
-		var err error
-		storeDir, err = specreview.DefaultStoreDir()
-		if err != nil {
-			return err
-		}
-	}
-	cleanStore, err := specreview.ValidateStoreDir(storeDir, allowTemp)
-	if err != nil {
-		return err
-	}
-	realStore, err := filepath.EvalSymlinks(cleanStore)
-	if err != nil {
-		return fault.New("SPEC_REVIEW_STALE", "Spec-reviews store directory does not exist")
-	}
-	joined := filepath.Join(realStore, filepath.FromSlash(cleanRel))
-	resolved, err := filepath.EvalSymlinks(joined)
-	if err != nil {
-		return fault.New("SPEC_REVIEW_STALE", "Permanent spec review report is missing or unreadable")
-	}
-	rel, err := filepath.Rel(realStore, resolved)
-	if err != nil || !filepath.IsLocal(rel) || rel == "." {
-		return fault.New("SPEC_REVIEW_STALE", "Permanent spec review report escapes store directory")
-	}
-	raw, err := readRegularFile(resolved, "SPEC_REVIEW_STALE")
-	if err != nil {
-		return fault.New("SPEC_REVIEW_STALE", "Permanent spec review report is unreadable")
-	}
-	if sha256Hex(raw) != expectedSHA {
-		return fault.New("SPEC_REVIEW_STALE", "Permanent spec review report SHA-256 mismatch")
-	}
-	return nil
+	_, err := specreview.ResolveReviewBundle(
+		roots,
+		allowTemp,
+		sr.ReportRelPath,
+		sr.ReportSHA256,
+		sr.SpecSHA256,
+		sr.PlanSHA256,
+		sr.TicketsSHA256,
+	)
+	return err
 }
 
 func verifyAndConsumeUrgentDecision(x *book.Tx, project, planID, decisionID string, now int64) error {
