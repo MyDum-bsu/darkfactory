@@ -28,6 +28,8 @@ type dualHarness struct {
 	workerEvidence  string
 	barrier         *twoWayBarrier
 	block5AUntilCtx bool
+	specBlocked     chan struct{}
+	specBlockedOnce sync.Once
 	criticVerdict   string
 	criticFinding   string
 	specVerdict     string
@@ -99,6 +101,7 @@ func (h *dualHarness) Call(ctx context.Context, j runtime.Job) (runtime.Result, 
 	}
 	barrier := h.barrier
 	block5A := h.block5AUntilCtx
+	specBlocked := h.specBlocked
 	cVerdict := h.criticVerdict
 	if cVerdict == "" {
 		cVerdict = "APPROVE"
@@ -180,6 +183,9 @@ func (h *dualHarness) Call(ctx context.Context, j runtime.Job) (runtime.Result, 
 			}
 		}
 		if block5A {
+			if specBlocked != nil {
+				h.specBlockedOnce.Do(func() { close(specBlocked) })
+			}
 			<-ctx.Done()
 			h.mu.Lock()
 			h.specCanceled = true
@@ -196,6 +202,15 @@ func (h *dualHarness) Call(ctx context.Context, j runtime.Job) (runtime.Result, 
 		if barrier != nil {
 			if err := barrier.arrive(ctx, "critic"); err != nil {
 				return r, err
+			}
+		}
+		if specBlocked != nil {
+			select {
+			case <-specBlocked:
+			case <-ctx.Done():
+				return r, ctx.Err()
+			case <-time.After(30 * time.Second):
+				return r, errors.New("timed out waiting for 5A (spec_critic) to enter blocked state")
 			}
 		}
 		r.Verdict = cVerdict
@@ -458,8 +473,8 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	})
 	h := &dualHarness{
 		editFile:        "src/cancel.go",
-		barrier:         newTwoWayBarrier(30 * time.Second),
 		block5AUntilCtx: true,
+		specBlocked:     make(chan struct{}),
 		criticVerdict:   "REQUEST_CHANGES",
 		criticFinding:   "P1 missing nil guard",
 	}
