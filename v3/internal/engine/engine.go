@@ -554,7 +554,7 @@ func (a *attempt) loadSpecReviewContext(s book.State) error {
 	if !ok || sr.ID == "" {
 		return fault.New("SPEC_REVIEW_STALE", "Referenced SpecReview does not exist in Book")
 	}
-	if (sr.TicketsPath != "") != (strings.TrimSpace(sr.TicketsSHA256) != "") {
+	if (strings.TrimSpace(sr.TicketsPath) != "") != (strings.TrimSpace(sr.TicketsSHA256) != "") {
 		return fault.New("SPEC_REVIEW_STALE", "SpecReview tickets metadata is inconsistent")
 	}
 	bundle, err := specreview.ResolveReviewBundle(

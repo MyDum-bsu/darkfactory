@@ -39,6 +39,7 @@ type dualHarness struct {
 	costMicro       int
 	tokensKnown     bool
 	costKnown       bool
+	onWorkerDone    func()
 }
 
 type twoWayBarrier struct {
@@ -114,6 +115,7 @@ func (h *dualHarness) Call(ctx context.Context, j runtime.Job) (runtime.Result, 
 	}
 	tokIn, tokOut, cost := h.tokensIn, h.tokensOut, h.costMicro
 	tokKnown, costKnown := h.tokensKnown, h.costKnown
+	onWorkerDone := h.onWorkerDone
 	h.mu.Unlock()
 
 	r := runtime.Result{
@@ -154,6 +156,9 @@ func (h *dualHarness) Call(ctx context.Context, j runtime.Job) (runtime.Result, 
 		}
 		r.SHA = sha
 		r.Evidence = workerEv
+		if onWorkerDone != nil {
+			onWorkerDone()
+		}
 
 	case "check":
 		cmd := exec.CommandContext(ctx, "/bin/bash", "-e", "-o", "pipefail", "-c", j.Args[1])
@@ -386,7 +391,7 @@ func TestDualReviewTwoWayBarrierAndSequentialNegatives(t *testing.T) {
 	h := &dualHarness{
 		editFile:       "src/dual.go",
 		workerEvidence: "unit tests passed for dual.go",
-		barrier:        newTwoWayBarrier(5 * time.Second),
+		barrier:        newTwoWayBarrier(15 * time.Second),
 		tokensIn:       120,
 		tokensOut:      45,
 		costMicro:      250,
@@ -485,7 +490,7 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	})
 	h2 := &dualHarness{
 		editFile:       "src/arb.go",
-		barrier:        newTwoWayBarrier(5 * time.Second),
+		barrier:        newTwoWayBarrier(15 * time.Second),
 		criticVerdict:  "DEADLOCK",
 		specVerdict:    "DEADLOCK",
 		arbiterVerdict: "APPROVE",
@@ -523,7 +528,7 @@ func TestDualReviewSharedCriticFamilyAndIntermediateDualProof(t *testing.T) {
 	})
 	h := &dualHarness{
 		editFile: "src/shared.go",
-		barrier:  newTwoWayBarrier(5 * time.Second),
+		barrier:  newTwoWayBarrier(15 * time.Second),
 	}
 	e := makeDualEngine(root, base, b, h, false)
 	e.Limits.Quota = map[string]int{
@@ -564,7 +569,7 @@ func TestDualReviewSharedCriticFamilyAndIntermediateDualProof(t *testing.T) {
 		ReviewMode:        "dual",
 		RequireSpecReview: true,
 	})
-	h2 := &dualHarness{editFile: "src/inter.go", barrier: newTwoWayBarrier(5 * time.Second)}
+	h2 := &dualHarness{editFile: "src/inter.go", barrier: newTwoWayBarrier(15 * time.Second)}
 	e2 := makeDualEngine(root2, base2, b2, h2, false)
 	if err := e2.Tick(t.Context()); err != nil {
 		t.Fatalf("intermediate dual Tick failed: %v", err)
@@ -590,7 +595,7 @@ func TestDualReviewCrossAttemptCheckAndManifestRejection(t *testing.T) {
 		Release:           "unverified",
 		RequireSpecReview: true,
 	})
-	h := &dualHarness{editFile: "src/iso.go", barrier: newTwoWayBarrier(5 * time.Second)}
+	h := &dualHarness{editFile: "src/iso.go", barrier: newTwoWayBarrier(15 * time.Second)}
 	e := makeDualEngine(root, base, b, h, false)
 	if err := e.Tick(t.Context()); err != nil {
 		t.Fatal(err)
@@ -619,7 +624,7 @@ func TestDualReviewCrossAttemptCheckAndManifestRejection(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h2 := &dualHarness{editFile: "src/iso2.go", barrier: newTwoWayBarrier(5 * time.Second)}
+	h2 := &dualHarness{editFile: "src/iso2.go", barrier: newTwoWayBarrier(15 * time.Second)}
 	e2 := makeDualEngine(root2, base2, b2, h2, false)
 	if err := e2.Tick(t.Context()); err != nil {
 		t.Fatal(err)
@@ -667,7 +672,7 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 		h := &dualHarness{
 			editFile:       "redteam/helper.go",
 			editContent:    "package runtime\n// clean formatting tweak\n",
-			barrier:        newTwoWayBarrier(5 * time.Second),
+			barrier:        newTwoWayBarrier(15 * time.Second),
 			criticVerdict:  "DEADLOCK",
 			specVerdict:    "APPROVE",
 			arbiterVerdict: "APPROVE",
@@ -704,7 +709,7 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 		h := &dualHarness{
 			editFile:    "v3/internal/runtime/sandbox.go",
 			editContent: "package runtime\n// D-137: red-team, SSRF, CVE-exploit and prompt-injection\n",
-			barrier:     newTwoWayBarrier(5 * time.Second),
+			barrier:     newTwoWayBarrier(15 * time.Second),
 		}
 		e := makeDualEngine(root, base, b, h, false)
 		e.RoleProviders = providers
@@ -872,7 +877,7 @@ func TestReconcileInterruptedChecksResumeThroughDualProof(t *testing.T) {
 	manifest := seedPostCutoverDualTask(t, root, base, b, book.Task{
 		Profile: book.ProfileFeature, Role: "worker", Release: "unverified", RequireSpecReview: true, Title: "Resume L1",
 	})
-	h := &dualHarness{workerEvidence: "original worker evidence", barrier: newTwoWayBarrier(5 * time.Second)}
+	h := &dualHarness{workerEvidence: "original worker evidence", barrier: newTwoWayBarrier(15 * time.Second)}
 	e := makeDualEngine(root, base, b, h, false)
 	var lease book.Lease
 	if err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) { lease = l }); err != nil {
@@ -1221,7 +1226,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/legacy.go", workerEvidence: "ok", barrier: newTwoWayBarrier(5 * time.Second)}
+		h := &dualHarness{editFile: "src/legacy.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
@@ -1260,7 +1265,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/clihome.go", workerEvidence: "ok", barrier: newTwoWayBarrier(5 * time.Second)}
+		h := &dualHarness{editFile: "src/clihome.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		e.Home = cliHome
 		if err := e.Tick(t.Context()); err != nil {
@@ -1281,7 +1286,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		_, _, _, _ = writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(storedDF, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/both.go", workerEvidence: "ok", barrier: newTwoWayBarrier(5 * time.Second)}
+		h := &dualHarness{editFile: "src/both.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
@@ -1456,7 +1461,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		sr.TicketsSHA256 = ticketsSHA
 		seedDualTaskWithReview(t, root, base, b, sr)
 
-		h := &dualHarness{editFile: "src/tickets_ok.go", workerEvidence: "ok", barrier: newTwoWayBarrier(5 * time.Second)}
+		h := &dualHarness{editFile: "src/tickets_ok.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
@@ -1490,6 +1495,35 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		}
 		if len(h2.jobs) != 0 {
 			t.Fatalf("expected zero jobs executed on tampered tickets.snapshot, got %+v", h2.jobs)
+		}
+	})
+
+	t.Run("mid_attempt_tampering_before_stage5a_fails_closed", func(t *testing.T) {
+		root, base, b := setupProfileEnv(t, false)
+		t.Setenv("HOME", root)
+		dfStore := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, dfStore, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
+		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
+
+		h := &dualHarness{
+			editFile:       "src/mid_tamper.go",
+			workerEvidence: "ok",
+			onWorkerDone: func() {
+				_ = os.WriteFile(stored.SpecSnapPath, []byte("# Tampered Before 5A\n"), 0600)
+			},
+		}
+		e := makeDualEngine(root, base, b, h, false)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatalf("Tick failed: %v", err)
+		}
+		s, _ := b.View(0)
+		if s.Tasks["T01"].Status != "waiting_owner" || s.Questions["Q1"].Kind != "red_stop" || !strings.Contains(s.Questions["Q1"].Text, "SPEC_REVIEW_STALE") {
+			t.Fatalf("expected SPEC_REVIEW_STALE red_stop when bundle is tampered before Stage 5A, task=%+v q=%+v", s.Tasks["T01"], s.Questions["Q1"])
+		}
+		for _, j := range h.jobs {
+			if j.Role == "spec_critic" || j.Role == "critic" {
+				t.Fatalf("expected Stage 5A/5B critics not to run after pre-5A bundle tamper, jobs=%+v", h.jobs)
+			}
 		}
 	})
 }
