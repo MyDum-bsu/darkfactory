@@ -1,4 +1,4 @@
-// Pure df3 domain model, state normalization, DAG layout, and POSIX sh helpers
+// Pure Darkfactory domain model, state normalization, DAG layout, and POSIX sh helpers
 // for the unified Herdr Factory Map panel. Zero PII / zero hardcoded hostnames.
 
 export const DF3_WEB_URL = "__DF_DF3_WEB_URL__";
@@ -7,9 +7,15 @@ export const STATE_PATH = "/api/state?mode=live";
 export const SCORECARD_PATH = "/api/scorecard?window=24h";
 export const DF3_LOCAL_API_URL = LOOPBACK + STATE_PATH;
 export const DF3_LOCAL_ANSWER_URL = "http://127.0.0.1:7313/api/answer?mode=live";
-export const DF3_BOOK_REL = ".local/state/df3-live/book.db";
-export const DF3_SERVE_ENV_REL = ".local/state/df3-live/serve.env";
-export const DF3_BIN_REL = ".local/bin/df3";
+export const DF_BOOK_REL = ".local/state/df-live/book.db";
+export const DF_SERVE_ENV_REL = ".local/state/df-live/serve.env";
+export const DF_BIN_REL = ".local/bin/dfc";
+export const DF3_BOOK_REL = DF_BOOK_REL;
+export const DF3_SERVE_ENV_REL = DF_SERVE_ENV_REL;
+export const DF3_BIN_REL = DF_BIN_REL;
+
+const LEGACY_BOOK_REL = ".local/state/df3-live/book.db";
+const LEGACY_BIN_REL = ".local/bin/df3";
 
 export function isExpandedUrl(value) {
   if (typeof value !== "string") return false;
@@ -35,13 +41,53 @@ export const DF3_REMOTE_ANSWER_URL = joinDf3Url(DF3_WEB_URL, "/api/answer?mode=l
 
 // POSIX sh scripts executed on cloud-worker.
 // Strict quoting invariant: zero backslash-escaped single quotes inside single quotes;
-// tr uses POSIX octal escapes (\042 = double quote, \047 = single quote).
-const localRead = (path) => [
+// control/quote chars use POSIX octal escapes (\042 = double quote, \047 = single quote).
+// Active state dir is selected strictly by book.db regular-file existence (never directory
+// existence), failing closed if both or neither exist or if any path is symlinked.
+const SELECT_ACTIVE_STATE_SH = [
   "set -eu",
-  `ENV_FILE="$HOME/${DF3_SERVE_ENV_REL}"`,
-  '[ -r "$ENV_FILE" ] || exit 2',
-  `KEY=$(sed -n 's/^DF3_OWNER_KEY=//p' "$ENV_FILE" | head -n 1 | tr -d '\\r\\042\\047')`,
-  '[ -n "$KEY" ] || exit 3',
+  'D1="$HOME/.local/state/df-live"',
+  'D2="$HOME/.local/state/df3-live"',
+  `B1="$HOME/${DF_BOOK_REL}"`,
+  `B2="$HOME/${LEGACY_BOOK_REL}"`,
+  'if [ -L "$D1" ] || [ -L "$D2" ] || [ -L "$B1" ] || [ -L "$B2" ]; then exit 4; fi',
+  'if { [ -e "$B1" ] && [ ! -f "$B1" ]; } || { [ -e "$B2" ] && [ ! -f "$B2" ]; }; then exit 4; fi',
+  'if [ -f "$B1" ]; then H1=1; else H1=0; fi',
+  'if [ -f "$B2" ]; then H2=1; else H2=0; fi',
+  'if [ "$H1" -eq 1 ] && [ "$H2" -eq 0 ]; then STATE_DIR="$D1"; BOOK="$B1"; elif [ "$H1" -eq 0 ] && [ "$H2" -eq 1 ]; then STATE_DIR="$D2"; BOOK="$B2"; else exit 4; fi',
+];
+
+const SELECT_BIN_SH = [
+  `if [ -f "$HOME/${DF_BIN_REL}" ] && [ -x "$HOME/${DF_BIN_REL}" ]; then BIN="$HOME/${DF_BIN_REL}"; elif [ -f "$HOME/${LEGACY_BIN_REL}" ] && [ -x "$HOME/${LEGACY_BIN_REL}" ]; then BIN="$HOME/${LEGACY_BIN_REL}"; else exit 5; fi`,
+];
+
+const readServeEnvKeySh = (primaryKey, legacyKey, outVar) => [
+  ...SELECT_ACTIVE_STATE_SH,
+  'ENV_FILE="$STATE_DIR/serve.env"',
+  '[ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ] && [ -r "$ENV_FILE" ] || exit 2',
+  `CR=$(printf '\\r'); DQ=$(printf '\\042'); SQ=$(printf '\\047')`,
+  'P_VAL=""; P_SEEN=0; L_VAL=""; L_SEEN=0',
+  'while IFS= read -r LINE || [ -n "$LINE" ]; do ' +
+    'LINE=${LINE%"$CR"}; ' +
+    'LINE=${LINE#"${LINE%%[![:space:]]*}"}; ' +
+    'LINE=${LINE%"${LINE##*[![:space:]]}"}; ' +
+    'case "$LINE" in ""|\\#*) continue ;; esac; ' +
+    'case "$LINE" in export[[:space:]]*) LINE=${LINE#export}; LINE=${LINE#"${LINE%%[![:space:]]*}"} ;; esac; ' +
+    'case "$LINE" in *=*) ;; *) continue ;; esac; ' +
+    'K=${LINE%%=*}; V=${LINE#*=}; ' +
+    'K=${K%"${K##*[![:space:]]}"}; ' +
+    'V=${V#"${V%%[![:space:]]*}"}; V=${V%"${V##*[![:space:]]}"}; ' +
+    'case "$V" in "$DQ"*"$DQ") V=${V#"$DQ"}; V=${V%"$DQ"} ;; "$SQ"*"$SQ") V=${V#"$SQ"}; V=${V%"$SQ"} ;; esac; ' +
+    'case "$V" in *"$CR"*) exit 6 ;; esac; ' +
+    `if [ "$K" = "${primaryKey}" ]; then P_SEEN=$((P_SEEN + 1)); [ "$P_SEEN" -eq 1 ] || exit 6; P_VAL="$V"; ` +
+    `elif [ "$K" = "${legacyKey}" ]; then L_SEEN=$((L_SEEN + 1)); [ "$L_SEEN" -eq 1 ] || exit 6; L_VAL="$V"; fi; ` +
+    'done < "$ENV_FILE"',
+  'if [ -n "$P_VAL" ] && [ -n "$L_VAL" ] && [ "$P_VAL" != "$L_VAL" ]; then exit 6; fi',
+  `if [ -n "$P_VAL" ]; then ${outVar}="$P_VAL"; elif [ -n "$L_VAL" ]; then ${outVar}="$L_VAL"; else exit 3; fi`,
+];
+
+const localRead = (path) => [
+  ...readServeEnvKeySh("DF_OWNER_KEY", "DF3_OWNER_KEY", "KEY"),
   `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 14 -H @- '${LOOPBACK}${path}'`,
 ].join("; ");
 
@@ -68,25 +114,27 @@ export function factoryEventsRequest(after = "0:0") {
   return { path, script: localRead(path) };
 }
 
-export const LOCAL_STATUS_SH = `exec "$HOME/${DF3_BIN_REL}" status --book "$HOME/${DF3_BOOK_REL}" --json`;
-
-export const LOCAL_ANSWER_SH = [
-  "set -eu",
-  `ENV_FILE="$HOME/${DF3_SERVE_ENV_REL}"`,
-  '[ -r "$ENV_FILE" ] || exit 2',
-  `KEY=$(sed -n 's/^DF3_OWNER_KEY=//p' "$ENV_FILE" | head -n 1 | tr -d '\\r\\042\\047')`,
-  '[ -n "$KEY" ] || exit 3',
-  'PAYLOAD="$1"',
-  `printf 'header = "Authorization: Bearer %s"\\n' "$KEY" | curl -fsS --max-time 6 -X POST -H 'Content-Type: application/json' -K - --data-raw "$PAYLOAD" '${DF3_LOCAL_ANSWER_URL}'`,
+export const LOCAL_STATUS_SH = [
+  ...SELECT_ACTIVE_STATE_SH,
+  ...SELECT_BIN_SH,
+  'exec "$BIN" status --book "$BOOK" --json',
 ].join("; ");
 
-export const LOCAL_REQUEST_SH = `BIN="$HOME/${DF3_BIN_REL}"; BOOK="$HOME/${DF3_BOOK_REL}"; exec "$BIN" request --write --book "$BOOK" --project "$1" --profile "$2" --text "$3" --outcome "$4"`;
+export const LOCAL_ANSWER_SH = [
+  ...readServeEnvKeySh("DF_OWNER_KEY", "DF3_OWNER_KEY", "KEY"),
+  'PAYLOAD="$1"',
+  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 6 -X POST -H 'Content-Type: application/json' -H @- --data-raw "$PAYLOAD" '${DF3_LOCAL_ANSWER_URL}'`,
+].join("; ");
+
+export const LOCAL_REQUEST_SH = [
+  ...SELECT_ACTIVE_STATE_SH,
+  ...SELECT_BIN_SH,
+  'exec "$BIN" request --write --existing-only --book "$BOOK" --project "$1" --profile "$2" --text "$3" --outcome "$4"',
+].join("; ");
 
 export const LOCAL_PUBLIC_ORIGIN_SH = [
-  "set -eu",
-  `ENV_FILE="$HOME/${DF3_SERVE_ENV_REL}"`,
-  '[ -r "$ENV_FILE" ] || exit 2',
-  `sed -n 's/^DF3_PUBLIC_ORIGIN=//p' "$ENV_FILE" | head -n 1 | tr -d '\\r\\042\\047'`,
+  ...readServeEnvKeySh("DF_PUBLIC_ORIGIN", "DF3_PUBLIC_ORIGIN", "ORIGIN"),
+  `printf '%s\\n' "$ORIGIN"`,
 ].join("; ");
 
 export const PROFILES = Object.freeze(["quick", "feature", "hardened", "research"]);
@@ -294,16 +342,16 @@ function valuesOf(objOrArr) {
 
 /**
  * Normalizes EITHER `GET /api/state?mode=live` (PascalCase)
- * OR `df3 status --book ... --json` (lowercase) into a single canonical shape.
+ * OR `dfc status --book ... --json` (lowercase) into a single canonical shape.
  */
 export function normalizeDf3State(raw, source = "api_local") {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.Demo === true || raw.demo === true) {
-    throw new Error("invalid df3 payload");
+    throw new Error("invalid Darkfactory payload");
   }
   const isApiShape = Object.hasOwn(raw, "Tasks");
   const rawTasks = isApiShape ? raw.Tasks : raw.tasks;
   // An empty Go slice may be null. Missing or malformed tasks aren't a live zero.
-  if (typeof rawTasks !== "object") throw new Error("invalid df3 tasks");
+  if (typeof rawTasks !== "object") throw new Error("invalid Darkfactory tasks");
   const atMs = Number(isApiShape ? raw.At : raw.at_ms) || Date.now();
   const writable = isApiShape ? raw.Writable === true : raw.writable === true;
   const slots = Number(isApiShape ? raw.Slots : raw.slots) || 0;
@@ -744,7 +792,7 @@ export function normalizeRequestParams({ project, profile, text, outcome, bookPa
     profile: prof,
     text: cleanText,
     outcome: cleanOutcome,
-    bookPath: bookPath || DF3_BOOK_REL,
+    bookPath: bookPath || DF_BOOK_REL,
   };
 }
 
@@ -753,6 +801,7 @@ export function buildRequestCommandArgs(params) {
   return [
     "request",
     "--write",
+    "--existing-only",
     "--book",
     req.bookPath,
     "--project",

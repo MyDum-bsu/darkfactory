@@ -320,7 +320,7 @@ export default class DarkfactoryStatus extends View {
       .child(pill("df-host-pill", hostText, null))
       .child(pill("df-ctx-pill", modelText, () => this.toggleFactoryMap("sessions")))
       .when(Boolean(activeTask), el => el.child(pill("df-active-task-pill", `${activeTask.id} · ${activeTask.title.slice(0, 48)}`,
-        () => this.toggleFactoryMap(activeTask.request ? { request: activeTask.request } : "df3"))))
+        () => this.toggleFactoryMap(activeTask.request ? { request: activeTask.request } : "book"))))
       .child(pill("df-board-pill", queueText, () => this.toggleFactoryMap("queue")))
       .when(needsYou > 0, el =>
         el.child(pill("df-needs-you-pill", `Needs you · ${needsYou}`, () => this.toggleFactoryMap("needsYou"))))

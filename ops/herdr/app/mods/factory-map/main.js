@@ -1,6 +1,6 @@
 // Unified Herdr GPUI Factory Map panel:
 //   - Usage (default): Subscriptions + Pace/Forecast Trends + FinOps + Machines Sparklines
-//   - df3: Live scrollable Darkfactory v3 panel (Схема | Очередь | Машины | Книга)
+//   - Book (internal tab key "df3"): Live scrollable Darkfactory panel (Схема | Очередь | Машины | Книга)
 //   - Sessions: Live Fleet Agent Sessions
 //
 // Keeps all 0-PII placeholders (__DF_SNAPSHOT_URL__, __DF_CONTROL_ROOM_URL__,
@@ -112,7 +112,7 @@ export default class FactoryMap extends View {
     const p = props() ?? {};
     this.expanded = Boolean(p.expanded);
     this.from = p.from ?? null;
-    this.tab = ["fleet", "df3", "sessions"].includes(p.tab) ? p.tab : "fleet"; // DEFAULT: Usage ("fleet")
+    this.tab = p.tab === "book" || p.tab === "darkfactory" ? "df3" : ["fleet", "df3", "sessions"].includes(p.tab) ? p.tab : "fleet"; // DEFAULT: Usage ("fleet")
     this.snap = null;
     this.piGeminiUltra = null;
     this.error = null;
@@ -130,7 +130,7 @@ export default class FactoryMap extends View {
     });
 
     if (checking()) return;
-    // Concurrent non-blocking polling: snapshot/Usage and live df3 update independently.
+    // Concurrent non-blocking polling: snapshot/Usage and live Book update independently.
     cx.spawn(async (cx1) => {
       for (;;) {
         await this.refreshSnapshot();
@@ -210,7 +210,7 @@ export default class FactoryMap extends View {
     } else if (req === "queue") {
       this.tab = "df3";
       this.ensureDf3().subtab = "queue";
-    } else if (req === "df3" || req === "map" || req === "board") {
+    } else if (req === "df3" || req === "book" || req === "darkfactory" || req === "map" || req === "board") {
       this.tab = "df3";
     } else if (req === "fleet" || req === "usage") {
       this.tab = "fleet";
@@ -2108,7 +2108,7 @@ export default class FactoryMap extends View {
                   .border(1)
                   .border_color(c.line)
                   .child(seg("fleet", "Usage"))
-                  .child(seg("df3", "df3", openQCount > 0))
+                  .child(seg("df3", "Book", openQCount > 0))
                   .child(seg("sessions", "Sessions")),
               )
               .child(

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { host } from "./test-fixtures/workspace-host.mjs";
 import {
+  DF_BIN_REL, DF_BOOK_REL, DF_SERVE_ENV_REL,
+  DF3_BIN_REL, DF3_BOOK_REL, DF3_SERVE_ENV_REL,
   LOCAL_API_SH, LOCAL_STATUS_SH, compareCursors, factoryEventsRequest, normalizeDf3State, validCursor,
 } from "./app/mods/factory-map/df3-model.js";
 
@@ -291,7 +295,10 @@ test("unset, unsafe and unreachable web origins use authenticated loopback on cl
     for (const [, args, opts] of reads) {
       assert.equal(opts.on, "cloud-worker");
       assert.equal(args[0], "-c");
-      assert.match(args[1], /df3-live\/serve\.env/);
+      assert.match(args[1], /df-live\/book\.db/);
+      assert.match(args[1], /df3-live\/book\.db/);
+      assert.match(args[1], /STATE_DIR\/serve\.env/);
+      assert.match(args[1], /DF_OWNER_KEY/);
       assert.match(args[1], /DF3_OWNER_KEY/);
       assert.match(args[1], /127\.0\.0\.1:7313\/api\/(?:state|factory-events)/);
       assert.doesNotMatch(JSON.stringify(args), /local-only-fixture/);
@@ -562,4 +569,86 @@ test("the status mod has no dependency on the snapshot or monthly cloud spend", 
   assert.doesNotMatch(source, /__DF_SNAPSHOT_URL__|monthEur|MONTH_LIMIT|€|boardStatus|activeTrees/);
   assert.match(source, /__DF_DF3_WEB_URL__/);
   assert.match(source, /df-herdr-telemetry/);
+});
+
+test("W2R-P1-13: status bar uses Book handoff without visible df3/v3 copy and shell helpers enforce single-Book + serve.env conflict rules", async (t) => {
+  assert.equal(DF_BOOK_REL, ".local/state/df-live/book.db");
+  assert.equal(DF_SERVE_ENV_REL, ".local/state/df-live/serve.env");
+  assert.equal(DF_BIN_REL, ".local/bin/dfc");
+  assert.equal(DF3_BOOK_REL, DF_BOOK_REL);
+  assert.equal(DF3_SERVE_ENV_REL, DF_SERVE_ENV_REL);
+  assert.equal(DF3_BIN_REL, DF_BIN_REL);
+
+  // Active task without request routes via "book" and opens the Book tab cleanly.
+  const status = newStatus();
+  const map = new FactoryMap();
+  map.init();
+  const raw = state();
+  raw.Tasks.T04.Request = "";
+  status.state = map.df3.state = normalizeDf3State(raw);
+  assert.doesNotMatch(text(status.render()), /\bdf3\b|\bv3\b/i);
+  click(pill(status, "active-task"));
+  assert.equal(host.shared.get("df.mapTab"), "book");
+  map.render();
+  assert.equal(map.tab, "df3");
+  assert.equal(host.shared.get("df.mapTab"), null);
+
+  // Execute real POSIX /bin/sh helpers against isolated HOME fixtures.
+  const runSh = (script, homeDir, pathDir) => spawnSync("/bin/sh", ["-c", script], {
+    env: { HOME: homeDir, PATH: pathDir ? `${pathDir}:${process.env.PATH}` : process.env.PATH },
+    encoding: "utf8",
+  });
+
+  const makeHome = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "df-status-book-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  // 1. Neither book.db exists -> LOCAL_API_SH, factoryEventsRequest, and LOCAL_STATUS_SH fail closed.
+  const emptyHome = await makeHome();
+  await mkdir(join(emptyHome, ".local/state/df-live"), { recursive: true });
+  await writeFile(join(emptyHome, ".local/state/df-live/serve.env"), "DF_OWNER_KEY=secret-unused-111111111111111111111111111\n", { mode: 0o600 });
+  for (const script of [LOCAL_API_SH, factoryEventsRequest("0:0").script, LOCAL_STATUS_SH]) {
+    const res = runSh(script, emptyHome);
+    assert.notEqual(res.status, 0);
+    assert.equal(res.stdout, "");
+    assert.doesNotMatch(res.stdout + res.stderr, /secret-unused/);
+  }
+
+  // 2. Both df-live/book.db and df3-live/book.db exist -> fail closed.
+  const bothHome = await makeHome();
+  for (const sub of ["df-live", "df3-live"]) {
+    await mkdir(join(bothHome, ".local/state", sub), { recursive: true, mode: 0o700 });
+    await writeFile(join(bothHome, ".local/state", sub, "book.db"), "stub", { mode: 0o600 });
+    await writeFile(join(bothHome, ".local/state", sub, "serve.env"), "DF_OWNER_KEY=secret-both-22222222222222222222222222222\n", { mode: 0o600 });
+  }
+  for (const script of [LOCAL_API_SH, factoryEventsRequest("0:0").script, LOCAL_STATUS_SH]) {
+    const res = runSh(script, bothHome);
+    assert.notEqual(res.status, 0);
+    assert.equal(res.stdout, "");
+    assert.doesNotMatch(res.stdout + res.stderr, /secret-both/);
+  }
+
+  // 3. Conflicting DF_OWNER_KEY vs DF3_OWNER_KEY in active state dir -> fail closed without leaking secrets.
+  const conflictHome = await makeHome();
+  const fakeBin = join(conflictHome, "fake-bin");
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(join(fakeBin, "curl"), "#!/bin/sh\necho CURL_SHOULD_NOT_RUN >&2\nexit 99\n");
+  await chmod(join(fakeBin, "curl"), 0o755);
+  await mkdir(join(conflictHome, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+  await writeFile(join(conflictHome, ".local/state/df-live/book.db"), "stub", { mode: 0o600 });
+  const secA = "secret-alpha-conflict-aaaaaaaaaaaaaaaaaaaa";
+  const secB = "secret-beta-conflict-bbbbbbbbbbbbbbbbbbbb";
+  await writeFile(
+    join(conflictHome, ".local/state/df-live/serve.env"),
+    `DF_OWNER_KEY=${secA}\nDF3_OWNER_KEY=${secB}\n`,
+    { mode: 0o600 },
+  );
+  for (const script of [LOCAL_API_SH, factoryEventsRequest("0:0").script]) {
+    const res = runSh(script, conflictHome, fakeBin);
+    assert.notEqual(res.status, 0);
+    assert.equal(res.stdout, "");
+    assert.doesNotMatch(res.stdout + res.stderr, new RegExp(`${secA}|${secB}|CURL_SHOULD_NOT_RUN`));
+  }
 });

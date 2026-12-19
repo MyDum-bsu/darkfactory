@@ -1,6 +1,6 @@
-// Live Darkfactory v3 view and controller embedded inside the unified Herdr Factory Map panel.
+// Live Darkfactory view and controller embedded inside the unified Herdr Factory Map panel.
 // Strict GPUI compliance: hex colors only (#00000000 for empty fills), direct svg(path) calls,
-// zero cross-mod relative imports, and explicit overflow_y_scroll() on every df3 sub-tab.
+// zero cross-mod relative imports, and explicit overflow_y_scroll() on every Book sub-tab.
 
 import { div } from "gpui-kit";
 import * as gpuiBase from "gpui-base";
@@ -77,11 +77,11 @@ export async function openDf3WebObservatory({ webUrl = "", workerHost = "cloud-w
 }
 
 function effectiveWebUrl(webUrl) {
-  return [webUrl, DF3_WEB_URL, shared("df3.webUrl")].find(isExpandedUrl) ?? "";
+  return [webUrl, DF3_WEB_URL, shared("df.webUrl"), shared("df3.webUrl")].find(isExpandedUrl) ?? "";
 }
 
 function effectiveOwnerKey(key) {
-  const value = key || shared("df3.ownerKey");
+  const value = key || shared("df.ownerKey") || shared("df3.ownerKey");
   return typeof value === "string" ? value : "";
 }
 
@@ -125,7 +125,7 @@ export async function fetchLiveDf3State(options = {}) {
   if (statusRes?.code === 0 && statusRes.stdout) {
     return normalizeDf3State(JSON.parse(statusRes.stdout), "book_status");
   }
-  throw new Error(statusRes?.stderr?.trim() || "df3 Book unreachable on cloud-worker");
+  throw new Error(statusRes?.stderr?.trim() || "Darkfactory Book unreachable on cloud-worker");
 }
 
 export class Df3Controller {
@@ -149,7 +149,7 @@ export class Df3Controller {
     this.answeringId = null;
 
     if (typeof TextareaState?.new === "function") {
-      this.taskInput = TextareaState.new({ placeholder: "Опишите задачу для df3…", rows: 3 });
+      this.taskInput = TextareaState.new({ placeholder: "Опишите задачу для Darkfactory…", rows: 3 });
       this.outcomeInput = TextareaState.new({ placeholder: "Критерий приёмки (тесты / результат)", rows: 2 });
     } else {
       this.taskInput = { _v: "", value() { return this._v; }, set_value(v) { this._v = String(v ?? ""); } };
@@ -199,7 +199,7 @@ export class Df3Controller {
 
   async openWebObservatory() {
     const opened = await openDf3WebObservatory({ webUrl: this.webUrl });
-    this.webError = opened ? null : "Не удалось открыть Observatory. Проверьте DF3_PUBLIC_ORIGIN на cloud-worker.";
+    this.webError = opened ? null : "Не удалось открыть Observatory. Проверьте DF_PUBLIC_ORIGIN на cloud-worker.";
     return opened;
   }
 
@@ -262,7 +262,7 @@ export class Df3Controller {
         { on: "cloud-worker", timeout: 12000 },
       );
       if (res?.code !== 0) {
-        this.actionMessage = `df3 request отклонён: ${res?.stderr?.trim() || `код ${res?.code ?? "?"}`}`;
+        this.actionMessage = `dfc request отклонён: ${safeLogText(res?.stderr?.trim() || `код ${res?.code ?? "?"}`, 160)}`;
         return false;
       }
       this.taskInput.set_value("");
@@ -728,7 +728,7 @@ export class Df3Controller {
             .bg(u.cardBg)
             .border(1)
             .border_color(c.accent)
-            .child(div().text_size(11.5).font_weight(600).text_color(u.title).child("Новая задача в df3 Book"))
+            .child(div().text_size(11.5).font_weight(600).text_color(u.title).child("Новая задача в Darkfactory Book"))
             .child(
               h_flex()
                 .gap(5)
@@ -877,7 +877,7 @@ export class Df3Controller {
       .child(
         v_flex()
           .gap(7)
-          .child(div().px(2).text_size(11.5).font_weight(600).text_color(c.dim).child("Узлы парка (df3 meter)"))
+          .child(div().px(2).text_size(11.5).font_weight(600).text_color(c.dim).child("Узлы парка (dfc meter)"))
           .children(
             this.state.hosts.map((h) => {
               const usedMiB = h.totalMiB > 0 ? Math.max(0, h.totalMiB - h.freeMiB) : 0;
@@ -919,7 +919,7 @@ export class Df3Controller {
                   ),
                 )
                 .when(!h.hasSample && h.freeMiB > 0, (el) =>
-                  el.child(div().text_size(10.5).font_family(mono).text_color(c.dim).child(`RAM свободно: ${h.freeMiB} MiB · ждёт df3 meter`)),
+                  el.child(div().text_size(10.5).font_family(mono).text_color(c.dim).child(`RAM свободно: ${h.freeMiB} MiB · ждёт dfc meter`)),
                 );
             }),
           ),
@@ -932,7 +932,7 @@ export class Df3Controller {
           .bg(u.cardBg)
           .border(1)
           .border_color(u.border)
-          .child(div().text_size(11.5).font_weight(600).text_color(u.title).child("Квоты провайдеров (df3)"))
+          .child(div().text_size(11.5).font_weight(600).text_color(u.title).child("Квоты провайдеров (Darkfactory)"))
           .children(
             this.state.quota.map((q) => {
               const fg = q.pct < 15 ? c.danger : q.pct < 40 ? c.accent : u.barCalm;
@@ -1104,7 +1104,7 @@ export class Df3Controller {
           .bg(u.cardBg)
           .border(1)
           .border_color(u.border)
-          .child(div().text_size(12.5).font_weight(600).text_color(u.title).child(this.error ? "Книга df3 недоступна" : "Загружаем df3 Book…"))
+          .child(div().text_size(12.5).font_weight(600).text_color(u.title).child(this.error ? "Книга Darkfactory недоступна" : "Загружаем Darkfactory Book…"))
           .when(Boolean(this.error), (el) =>
             el.child(div().text_size(11).font_family(mono).text_color(c.danger).child(this.error)),
           )

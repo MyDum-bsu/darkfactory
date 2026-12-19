@@ -9,14 +9,22 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { host } from "./test-fixtures/workspace-host.mjs";
 import { PILOT_MODELS } from "./pi-gemini-ultra-telemetry.mjs";
 import {
+  DF_BIN_REL,
+  DF_BOOK_REL,
+  DF_SERVE_ENV_REL,
+  DF3_BIN_REL,
+  DF3_BOOK_REL,
+  DF3_SERVE_ENV_REL,
   DF3_WEB_URL,
   LOCAL_ANSWER_SH,
   LOCAL_API_SH,
@@ -480,7 +488,8 @@ test("fetchLiveDf3State tries loopback /api/state first, falls back to df3 statu
       assert.match(args[1], /127\.0\.0\.1:7313\/api\/state\?mode=live/);
       return { code: 7, stdout: "", stderr: "serve down" };
     }
-    assert.match(args[1], /df3.*status.*--book.*book\.db.*--json/);
+    assert.match(args[1], /dfc.*status --book "\$BOOK" --json/);
+    assert.doesNotMatch(args[1], /--write/);
     return { code: 0, stdout: JSON.stringify(LIVE_STATUS_JSON), stderr: "" };
   };
   const state = await fetchLiveDf3State();
@@ -585,7 +594,8 @@ test("unified panel defaults to Usage, shows [Usage | df3 | Sessions] + Web ↗,
   assert.equal(view.tab, "fleet");
   const usageTree = view.render();
   assert.ok(byId(usageTree, "seg-fleet"), "missing Usage tab");
-  assert.ok(byId(usageTree, "seg-df3"), "missing df3 tab");
+  assert.ok(byId(usageTree, "seg-df3"), "missing Book tab");
+  assert.equal(textOf(byId(usageTree, "seg-df3")).trim(), "Book");
   assert.ok(byId(usageTree, "seg-sessions"), "missing Sessions tab");
   assert.ok(byId(usageTree, "df3-web-btn"), "missing top-bar Web ↗ button");
   assert.ok(byId(usageTree, "toggle-expand"), "missing expand button");
@@ -1465,7 +1475,8 @@ test("web and missing-terminal feedback stay inline without panel notifications"
   view.init();
   view.df3.state = normalizeDf3State(LIVE_API_STATE_JSON);
   assert.equal(await view.openWebObservatory(), false);
-  assert.match(textOf(byId(view.render(), "df3-web-error")), /DF3_PUBLIC_ORIGIN/);
+  assert.match(textOf(byId(view.render(), "df3-web-error")), /DF_PUBLIC_ORIGIN/);
+  assert.doesNotMatch(textOf(byId(view.render(), "df3-web-error")), /DF3_PUBLIC_ORIGIN/);
   host.shared.set("df3.webUrl", "https://worker.example.test");
   host.execImpl = () => ({ code: 0 });
   assert.equal(await view.openWebObservatory(), true);
@@ -1590,4 +1601,397 @@ test("W1-12c: localRead scripts use --max-time 14 (< 15000ms exec) and readDf3/f
   assert.equal(view.df3.state?.source, "api_local");
   assert.equal(view.df3.scorecard?.["24h"]?.accepted, 5);
   assert.equal(view.df3.latestEvent?.title, "Needs you");
+});
+
+test("W2R-P1-13: exports canonical DF_*_REL with DF3_* aliases, UI removes visible df3/v3 copy, and buildRequestCommandArgs includes --existing-only", async () => {
+  assert.equal(DF_BOOK_REL, ".local/state/df-live/book.db");
+  assert.equal(DF_SERVE_ENV_REL, ".local/state/df-live/serve.env");
+  assert.equal(DF_BIN_REL, ".local/bin/dfc");
+  assert.equal(DF3_BOOK_REL, DF_BOOK_REL);
+  assert.equal(DF3_SERVE_ENV_REL, DF_SERVE_ENV_REL);
+  assert.equal(DF3_BIN_REL, DF_BIN_REL);
+
+  const args = buildRequestCommandArgs({
+    project: "darkfactory",
+    profile: "feature",
+    text: "Check single book",
+    outcome: "All tests pass",
+  });
+  assert.deepEqual(args, [
+    "request",
+    "--write",
+    "--existing-only",
+    "--book",
+    DF_BOOK_REL,
+    "--project",
+    "darkfactory",
+    "--profile",
+    "feature",
+    "--text",
+    "Check single book",
+    "--outcome",
+    "All tests pass",
+  ]);
+
+  // Verify zero visible "df3" or "v3" copy across every Book/Factory Map view state.
+  resetHost();
+  const view = new FactoryMap();
+  view.init();
+  assert.doesNotMatch(view.df3.taskInput.opts?.placeholder ?? "", /\bdf3\b|\bv3\b/i);
+
+  // Loading & error states on Book tab
+  view.tab = "df3";
+  assert.doesNotMatch(textOf(view.render()), /\bdf3\b|\bv3\b/i);
+  view.df3.error = "offline";
+  assert.doesNotMatch(textOf(view.render()), /\bdf3\b|\bv3\b/i);
+  assert.match(textOf(view.render()), /Книга Darkfactory недоступна/);
+
+  // Web error and rejected request messages
+  await view.openWebObservatory();
+  assert.match(view.df3.webError, /DF_PUBLIC_ORIGIN/);
+  assert.doesNotMatch(view.df3.webError, /\bdf3\b|\bv3\b/i);
+
+  host.execImpl = async () => ({ code: 1, stdout: "", stderr: "BOOK_OPEN" });
+  view.df3.taskInput.set_value("Task title");
+  view.df3.outcomeInput.set_value("Task outcome");
+  assert.equal(await view.df3.submitNewTask(), false);
+  assert.match(view.df3.actionMessage, /dfc request отклонён/);
+  assert.doesNotMatch(view.df3.actionMessage, /\bdf3\b|\bv3\b/i);
+
+  // Populated Book subtabs (schema, queue+composer, machines with waiting meter, book) with neutral run IDs
+  const neutralApi = structuredClone(LIVE_API_STATE_JSON);
+  neutralApi.Runs = {
+    "df-run-t02": { ...LIVE_API_STATE_JSON.Runs["df3-run-t02"], ID: "df-run-t02", Tab: "df-run-t02" },
+  };
+  neutralApi.Hosts = {
+    "cloud-hub": LIVE_API_STATE_JSON.Hosts["cloud-hub"],
+  };
+  view.df3.state = normalizeDf3State(neutralApi, "api_local");
+  view.df3.error = null;
+  view.df3.composerOpen = true;
+  for (const sub of ["schema", "queue", "machines", "book"]) {
+    view.df3.subtab = sub;
+    const renderedText = textOf(view.render());
+    assert.doesNotMatch(renderedText, /\bdf3\b|\bv3\b/i, `visible df3/v3 text leaked in subtab ${sub}: ${renderedText}`);
+  }
+  view.df3.subtab = "machines";
+  const machText = textOf(view.render());
+  assert.match(machText, /Узлы парка \(dfc meter\)/);
+  assert.match(machText, /ждёт dfc meter/);
+  assert.match(machText, /Квоты провайдеров \(Darkfactory\)/);
+});
+
+test("W2R-P1-13: POSIX sh helpers enforce single-active-Book, matching serve.env, and fail-closed credential conflict checks without secret leakage", async (t) => {
+  const mkHome = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "herdr-book-sel-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
+  const makeFakeCurl = async (dir, capturePath) => {
+    const binDir = join(dir, "fake-bin");
+    await mkdir(binDir, { recursive: true });
+    const script = [
+      "#!/bin/sh",
+      `cat > "${capturePath}.stdin"`,
+      `printf '%s\\n' "$@" > "${capturePath}.argv"`,
+      'printf \'{"ok":true}\'',
+    ].join("\n") + "\n";
+    await writeFile(join(binDir, "curl"), script);
+    await chmod(join(binDir, "curl"), 0o755);
+    return binDir;
+  };
+
+  const runSh = (script, homeDir, extraArgs = [], binDir = null) => spawnSync(
+    "/bin/sh",
+    ["-c", script, "_", ...extraArgs],
+    {
+      env: { HOME: homeDir, PATH: binDir ? `${binDir}:${process.env.PATH}` : process.env.PATH },
+      encoding: "utf8",
+    },
+  );
+
+  // 1. df-live/spec-reviews/ exists WITHOUT df-live/book.db while df3-live/book.db exists:
+  //    must select df3-live strictly (ignoring decoy df-live/serve.env).
+  {
+    const home = await mkHome();
+    const cap = join(home, "cap-legacy");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/state/df-live/spec-reviews"), { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(home, ".local/state/df-live/serve.env"),
+      "DF_OWNER_KEY=decoy-wrong-dir-key-000000000000000000000\nDF_PUBLIC_ORIGIN=https://decoy.example.test\n",
+      { mode: 0o600 },
+    );
+    await mkdir(join(home, ".local/state/df3-live"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df3-live/book.db"), "legacy-book", { mode: 0o600 });
+    const legacyKey = "legacy-active-owner-key-111111111111111111";
+    await writeFile(
+      join(home, ".local/state/df3-live/serve.env"),
+      `# comment\r\nexport DF3_OWNER_KEY="${legacyKey}"\r\nDF3_PUBLIC_ORIGIN='https://legacy.example.test:7313'\r\n`,
+      { mode: 0o600 },
+    );
+
+    const originRes = runSh(LOCAL_PUBLIC_ORIGIN_SH, home);
+    assert.equal(originRes.status, 0);
+    assert.equal(originRes.stdout.trim(), "https://legacy.example.test:7313");
+
+    const apiRes = runSh(LOCAL_API_SH, home, [], fakeBin);
+    assert.equal(apiRes.status, 0);
+    assert.equal(await readFile(`${cap}.stdin`, "utf8"), ["Authorization:", "Bearer", legacyKey].join(" ") + "\n");
+    assert.doesNotMatch(await readFile(`${cap}.argv`, "utf8"), new RegExp(legacyKey));
+
+    const ansRes = runSh(LOCAL_ANSWER_SH, home, ['{"ID":"Q1"}'], fakeBin);
+    assert.equal(ansRes.status, 0);
+    assert.equal(await readFile(`${cap}.stdin`, "utf8"), ["Authorization:", "Bearer", legacyKey].join(" ") + "\n");
+    assert.doesNotMatch(await readFile(`${cap}.argv`, "utf8"), new RegExp(legacyKey));
+  }
+
+  // 2. Canonical df-live/book.db exists with matching canonical + legacy serve.env (equal pair),
+  //    and df3-live/spec-reviews/ exists without df3-live/book.db -> succeeds from df-live.
+  {
+    const home = await mkHome();
+    const cap = join(home, "cap-canon");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+    await mkdir(join(home, ".local/state/df3-live/spec-reviews"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df-live/book.db"), "canon-book", { mode: 0o600 });
+    const sameKey = "shared-equal-owner-key-222222222222222222=end";
+    await writeFile(
+      join(home, ".local/state/df-live/serve.env"),
+      `DF_OWNER_KEY="${sameKey}"\nDF3_OWNER_KEY='${sameKey}'\nDF_PUBLIC_ORIGIN=https://canon.example.test\nDF3_PUBLIC_ORIGIN="https://canon.example.test"`,
+      { mode: 0o600 },
+    );
+
+    const originRes = runSh(LOCAL_PUBLIC_ORIGIN_SH, home);
+    assert.equal(originRes.status, 0);
+    assert.equal(originRes.stdout.trim(), "https://canon.example.test");
+
+    const apiRes = runSh(LOCAL_API_SH, home, [], fakeBin);
+    assert.equal(apiRes.status, 0);
+    assert.equal(await readFile(`${cap}.stdin`, "utf8"), ["Authorization:", "Bearer", sameKey].join(" ") + "\n");
+  }
+
+  // 3. Active df-live/book.db exists WITHOUT df-live/serve.env, while df3-live/serve.env exists:
+  //    must FAIL CLOSED and never cross-read df3-live/serve.env.
+  {
+    const home = await mkHome();
+    const cap = join(home, "cap-cross");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+    await mkdir(join(home, ".local/state/df3-live"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df-live/book.db"), "canon-book", { mode: 0o600 });
+    await writeFile(
+      join(home, ".local/state/df3-live/serve.env"),
+      "DF3_OWNER_KEY=other-dir-secret-333333333333333333333\nDF3_PUBLIC_ORIGIN=https://other.example.test\n",
+      { mode: 0o600 },
+    );
+    for (const [script, args] of [
+      [LOCAL_API_SH, []],
+      [LOCAL_ANSWER_SH, ['{"ID":"Q1"}']],
+      [LOCAL_PUBLIC_ORIGIN_SH, []],
+    ]) {
+      const res = runSh(script, home, args, fakeBin);
+      assert.notEqual(res.status, 0);
+      assert.equal(res.stdout, "");
+      assert.doesNotMatch(res.stdout + res.stderr, /other-dir-secret|other\.example\.test/);
+      assert.equal(existsSync(`${cap}.stdin`), false);
+    }
+  }
+
+  // 4. Both df-live/book.db and df3-live/book.db exist -> ALL helpers fail closed.
+  {
+    const home = await mkHome();
+    const cap = join(home, "cap-both");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/bin"), { recursive: true });
+    await writeFile(join(home, ".local/bin/dfc"), "#!/bin/sh\necho DFC_SHOULD_NOT_RUN >&2\nexit 99\n");
+    await chmod(join(home, ".local/bin/dfc"), 0o755);
+    for (const sub of ["df-live", "df3-live"]) {
+      await mkdir(join(home, ".local/state", sub), { recursive: true, mode: 0o700 });
+      await writeFile(join(home, ".local/state", sub, "book.db"), "book", { mode: 0o600 });
+      await writeFile(
+        join(home, ".local/state", sub, "serve.env"),
+        "DF_OWNER_KEY=dual-book-secret-44444444444444444444\nDF_PUBLIC_ORIGIN=https://dual.example.test\n",
+        { mode: 0o600 },
+      );
+    }
+    for (const [script, args] of [
+      [LOCAL_API_SH, []],
+      [LOCAL_SCORECARD_SH, []],
+      [factoryEventsRequest("0:0").script, []],
+      [LOCAL_ANSWER_SH, ['{"ID":"Q1"}']],
+      [LOCAL_PUBLIC_ORIGIN_SH, []],
+      [LOCAL_STATUS_SH, []],
+      [LOCAL_REQUEST_SH, ["darkfactory", "feature", "t", "o"]],
+    ]) {
+      const res = runSh(script, home, args, fakeBin);
+      assert.notEqual(res.status, 0);
+      assert.equal(res.stdout, "");
+      assert.doesNotMatch(res.stdout + res.stderr, /dual-book-secret|dual\.example\.test|DFC_SHOULD_NOT_RUN/);
+      assert.equal(existsSync(`${cap}.stdin`), false);
+    }
+  }
+
+  // 5. Neither book.db exists (even with dirs + serve.env) AND symlinked book.db / state dir -> fail closed.
+  {
+    const home = await mkHome();
+    const cap = join(home, "cap-none");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df-live/serve.env"), "DF_OWNER_KEY=no-book-secret-5555555555555555555555\n", { mode: 0o600 });
+    for (const [script, args] of [
+      [LOCAL_API_SH, []],
+      [LOCAL_PUBLIC_ORIGIN_SH, []],
+      [LOCAL_STATUS_SH, []],
+      [LOCAL_REQUEST_SH, ["darkfactory", "feature", "t", "o"]],
+    ]) {
+      const res = runSh(script, home, args, fakeBin);
+      assert.notEqual(res.status, 0);
+      assert.equal(res.stdout, "");
+      assert.doesNotMatch(res.stdout + res.stderr, /no-book-secret/);
+    }
+    assert.equal(existsSync(join(home, ".local/state/df-live/book.db")), false);
+    assert.equal(existsSync(join(home, ".local/state/df3-live")), false);
+
+    // Symlinked book.db must fail closed.
+    const realTarget = join(home, "elsewhere.db");
+    await writeFile(realTarget, "book", { mode: 0o600 });
+    await symlink(realTarget, join(home, ".local/state/df-live/book.db"));
+    const symRes = runSh(LOCAL_API_SH, home, [], fakeBin);
+    assert.notEqual(symRes.status, 0);
+    assert.equal(symRes.stdout, "");
+  }
+
+  // 6. Conflicting & duplicate DF_OWNER_KEY/DF3_OWNER_KEY and DF_PUBLIC_ORIGIN/DF3_PUBLIC_ORIGIN fail closed with 0 secret leak.
+  for (const envBody of [
+    "DF_OWNER_KEY=secret-left-666666666666666666666666\nDF3_OWNER_KEY=secret-right-77777777777777777777777\n",
+    "DF_OWNER_KEY=secret-left-666666666666666666666666\nDF_OWNER_KEY=secret-left-666666666666666666666666\n",
+    "DF3_OWNER_KEY=secret-right-77777777777777777777777\nDF3_OWNER_KEY=secret-right-77777777777777777777777\n",
+  ]) {
+    const home = await mkHome();
+    const cap = join(home, "cap-conflict-key");
+    const fakeBin = await makeFakeCurl(home, cap);
+    await mkdir(join(home, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df-live/book.db"), "book", { mode: 0o600 });
+    await writeFile(join(home, ".local/state/df-live/serve.env"), envBody, { mode: 0o600 });
+    for (const [script, args] of [
+      [LOCAL_API_SH, []],
+      [LOCAL_SCORECARD_SH, []],
+      [factoryEventsRequest("0:0").script, []],
+      [LOCAL_ANSWER_SH, ['{"ID":"Q1"}']],
+    ]) {
+      const res = runSh(script, home, args, fakeBin);
+      assert.notEqual(res.status, 0);
+      assert.equal(res.stdout, "");
+      assert.doesNotMatch(res.stdout + res.stderr, /secret-left|secret-right/);
+      assert.equal(existsSync(`${cap}.stdin`), false);
+    }
+  }
+
+  for (const envBody of [
+    "DF_PUBLIC_ORIGIN=https://origin-a.example.test\nDF3_PUBLIC_ORIGIN=https://origin-b.example.test\n",
+    "DF_PUBLIC_ORIGIN=https://origin-a.example.test\nDF_PUBLIC_ORIGIN=https://origin-a.example.test\n",
+  ]) {
+    const home = await mkHome();
+    await mkdir(join(home, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+    await writeFile(join(home, ".local/state/df-live/book.db"), "book", { mode: 0o600 });
+    await writeFile(join(home, ".local/state/df-live/serve.env"), envBody, { mode: 0o600 });
+    const res = runSh(LOCAL_PUBLIC_ORIGIN_SH, home);
+    assert.notEqual(res.status, 0);
+    assert.equal(res.stdout, "");
+    assert.doesNotMatch(res.stdout + res.stderr, /origin-a|origin-b/);
+  }
+});
+
+test("W2R-P1-13: real dfc request --write --existing-only prevents second Book creation on disappearance race and keeps dfc status read-only", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "herdr-dfc-race-"));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+
+  const realDfc = join(workDir, "dfc-real");
+  execFileSync("go", ["build", "-o", realDfc, "./cmd/df3"], {
+    cwd: join(repoRoot, "v3"),
+    stdio: "pipe",
+  });
+
+  // 1. Disappearance race: df-live/book.db exists for the shell selector, then disappears
+  //    (along with df-live/) immediately before real dfc request --write --existing-only runs.
+  const raceHome = join(workDir, "race-home");
+  await mkdir(join(raceHome, ".local/bin"), { recursive: true, mode: 0o700 });
+  await mkdir(join(raceHome, ".local/state/df-live"), { recursive: true, mode: 0o700 });
+  await writeFile(join(raceHome, ".local/state/df-live/book.db"), "vanishing", { mode: 0o600 });
+
+  const raceWrapper = [
+    "#!/bin/sh",
+    'rm -rf "$HOME/.local/state/df-live"',
+    `exec "${realDfc}" "$@"`,
+  ].join("\n") + "\n";
+  await writeFile(join(raceHome, ".local/bin/dfc"), raceWrapper);
+  await chmod(join(raceHome, ".local/bin/dfc"), 0o755);
+
+  const raceRes = spawnSync(
+    "/bin/sh",
+    ["-c", LOCAL_REQUEST_SH, "_", "darkfactory", "feature", "Race request", "Must not create book"],
+    { env: { HOME: raceHome, PATH: process.env.PATH }, encoding: "utf8" },
+  );
+  assert.notEqual(raceRes.status, 0, "disappearance race must fail closed");
+  assert.match(raceRes.stderr, /BOOK_OPEN/);
+  assert.equal(existsSync(join(raceHome, ".local/state/df-live/book.db")), false, "must not recreate df-live/book.db");
+  assert.equal(existsSync(join(raceHome, ".local/state/df-live")), false, "must not recreate df-live/");
+  assert.equal(existsSync(join(raceHome, ".local/state/df3-live")), false, "must not create df3-live/");
+
+  // 2. Positive real dfc: df-live/spec-reviews/ exists without df-live/book.db while a real
+  //    initialized 0600 Book exists in df3-live/book.db. Both LOCAL_STATUS_SH (read-only) and
+  //    LOCAL_REQUEST_SH (--existing-only) target df3-live/book.db without creating df-live/book.db.
+  const liveHome = join(workDir, "live-home");
+  await mkdir(join(liveHome, ".local/bin"), { recursive: true, mode: 0o700 });
+  await mkdir(join(liveHome, ".local/state/df-live/spec-reviews"), { recursive: true, mode: 0o700 });
+  await mkdir(join(liveHome, ".local/state/df3-live"), { recursive: true, mode: 0o700 });
+  await symlink(realDfc, join(liveHome, ".local/bin/dfc"));
+
+  // Seed a real initialized 0600 Book with enrolled darkfactory project in df3-live/book.db.
+  const bookPath = join(liveHome, ".local/state/df3-live/book.db");
+  const docsPath = join(workDir, "docs.json");
+  const policyPath = join(workDir, "policy.json");
+  const fleetPath = join(workDir, "fleet.yaml");
+  await writeFile(docsPath, JSON.stringify({
+    "herdr-app": { value: { spaces: [{ id: "sp-df", folder: workDir, name: "Darkfactory" }] } },
+  }), { mode: 0o600 });
+  await writeFile(policyPath, JSON.stringify({
+    channel: "scope",
+    route: { repoId: "darkfactory", base: "HEAD" },
+  }), { mode: 0o600 });
+  await writeFile(
+    fleetPath,
+    `projects:\n  - repo_id: darkfactory\n    repo_dir: ${workDir}\n    herdr_space_name: Darkfactory\n    channel: scope\n    policy: ${policyPath}\n`,
+    { mode: 0o600 },
+  );
+  execFileSync(realDfc, [
+    "import-fleet", "--write", "--book", bookPath, "--config", fleetPath, "--registry", docsPath,
+  ], { env: { HOME: liveHome, PATH: process.env.PATH }, stdio: "pipe" });
+
+  const statusRes = spawnSync("/bin/sh", ["-c", LOCAL_STATUS_SH], {
+    env: { HOME: liveHome, PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  const statusJson = JSON.parse(statusRes.stdout);
+  assert.equal(statusJson.projects.length, 1);
+  assert.equal(statusJson.requests?.length ?? 0, 0);
+  assert.equal(existsSync(join(liveHome, ".local/state/df-live/book.db")), false);
+
+  const reqRes = spawnSync(
+    "/bin/sh",
+    ["-c", LOCAL_REQUEST_SH, "_", "darkfactory", "feature", "First request", "Appended to active book"],
+    { env: { HOME: liveHome, PATH: process.env.PATH }, encoding: "utf8" },
+  );
+  assert.equal(reqRes.status, 0, reqRes.stderr);
+  assert.equal(existsSync(join(liveHome, ".local/state/df-live/book.db")), false, "must never create a second Book in df-live");
+
+  const statusAfter = spawnSync("/bin/sh", ["-c", LOCAL_STATUS_SH], {
+    env: { HOME: liveHome, PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(statusAfter.status, 0, statusAfter.stderr);
+  assert.equal(JSON.parse(statusAfter.stdout).requests.length, 1);
 });
