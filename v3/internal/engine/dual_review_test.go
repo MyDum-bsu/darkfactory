@@ -1413,15 +1413,21 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("production_disallows_tmp_store_by_default", func(t *testing.T) {
-		t.Setenv("TMPDIR", "/tmp")
+		tmpHome, err := os.MkdirTemp("/tmp", "df-tmp-store-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpHome) })
+
 		root, base, b := setupProfileEnv(t, false)
-		t.Setenv("HOME", root)
-		dfStore := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
+		t.Setenv("HOME", tmpHome)
+		dfStore := filepath.Join(tmpHome, ".local", "state", "df-live", "spec-reviews")
 		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, dfStore, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
 
 		h := &dualHarness{editFile: "src/notmp.go", workerEvidence: "ok"}
 		e := makeDualEngine(root, base, b, h, false)
+		e.Home = tmpHome
 		e.AllowTempStoreTest = false
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)

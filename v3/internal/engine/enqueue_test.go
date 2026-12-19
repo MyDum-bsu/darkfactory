@@ -1355,12 +1355,22 @@ func TestEnqueueReviewBundleContinuityAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("production_disallows_tmp_candidate_store", func(t *testing.T) {
-		t.Setenv("TMPDIR", "/tmp")
-		env, planRel, _, _, _, sr, _, _ := setupCandidateCase(t, "w2r-p1-10-notmp", false)
+		tmpHome, err := os.MkdirTemp("/tmp", "df-tmp-store-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpHome) })
+
+		env, planRel, pkt, caseID, reportPayload, sr, _, _ := setupCandidateCase(t, "w2r-p1-10-notmp", false)
+		dfStore := filepath.Join(tmpHome, ".local", "state", "df-live", "spec-reviews")
+		if _, err := specreview.WriteArtifacts(dfStore, true, pkt, caseID, 1, reportPayload); err != nil {
+			t.Fatalf("WriteArtifacts(tmpHome dfStore): %v", err)
+		}
+		t.Setenv("HOME", tmpHome)
 		cfg := env.cfg()
 		cfg.StoreDir = ""
 		cfg.AllowTempStoreTest = false
-		_, err := Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
+		_, err = Enqueue(cfg, EnqueueRequest{PlanFile: planRel, SpecReviewID: sr.ID})
 		assertFaultCode(t, err, "STORE_DIR_TMP")
 	})
 }
