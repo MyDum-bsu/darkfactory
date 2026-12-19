@@ -657,18 +657,22 @@ func TestProductionFleetD19Routing(t *testing.T) {
 	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
 	wantRoles := map[string][]string{
 		"teamlead":    {key(agyNeonSeat)},
-		"worker":      {"codex", key(agyNeonSeat)},
-		"critic":      {key(agyOpusSeat), key(agyNeonSeat)},
-		"spec_review": {key(agyOpusSeat), "codex", key(agyNeonSeat)},
-		"arbiter":     {key(agyOpusSeat), "codex", key(agyNeonSeat)},
+		"worker":      {"codex"},
+		"critic":      {key(agyOpusSeat)},
+		"spec_review": {key(agyOpusSeat), "codex"},
+		"arbiter":     {key(agyOpusSeat), "codex"},
 	}
 	if !slices.Equal(fleet.Seats, wantSeats) || !maps.EqualFunc(fleet.RoleProviders, wantRoles, slices.Equal[[]string]) {
-		t.Fatalf("unexpected D19 fleet: seats=%+v role_providers=%v", fleet.Seats, fleet.RoleProviders)
+		t.Fatalf("unexpected D-143 fleet: seats=%+v role_providers=%v", fleet.Seats, fleet.RoleProviders)
 	}
 	eng := Engine{Policy: Policy{Seats: fleet.Seats, RoleProviders: fleet.RoleProviders}}
-	funded := map[string]int{key(codexAstra): 80, key(agyNeonSeat): 5, key(agyOpusSeat): 90}
+	funded := map[string]int{key(codexAstra): 80, key(agyNeonSeat): 100, key(agyOpusSeat): 90}
 	lowNeon := maps.Clone(funded)
 	lowNeon[key(agyNeonSeat)] = 4
+	lowCodex := maps.Clone(funded)
+	lowCodex[key(codexAstra)] = 4
+	lowOpus := maps.Clone(funded)
+	lowOpus[key(agyOpusSeat)] = 4
 
 	feature := book.Task{Profile: book.ProfileFeature, ReviewMode: "dual", Stage3Required: true}
 	root := feature
@@ -676,20 +680,19 @@ func TestProductionFleetD19Routing(t *testing.T) {
 	defensive := feature
 	defensive.AllowedPaths = []string{"v3/internal/book/book.go", "v3/internal/book/events_test.go"}
 	for _, tc := range []struct {
-		name               string
-		task               book.Task
-		quota              map[string]int
-		wantWorker, want5A runtime.Seat
+		name  string
+		task  book.Task
+		quota map[string]int
 	}{
-		{"W2R-P1-05", root, funded, codexAstra, agyNeonSeat},
-		{"W2R-P1-05_low_neon", root, lowNeon, codexAstra, agyOpusSeat},
-		{"W2R-P1-01b_feature", defensive, funded, agyNeonSeat, agyOpusSeat},
-		{"feature_low_neon", defensive, lowNeon, codexAstra, agyOpusSeat},
+		{"W2R-P1-05", root, funded},
+		{"W2R-P1-05_low_neon", root, lowNeon},
+		{"W2R-P1-01b_feature", defensive, funded},
+		{"feature_low_neon", defensive, lowNeon},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			worker, err := eng.routeWorkerForTask(tc.task, tc.quota, nil)
-			if err != nil || worker != tc.wantWorker {
-				t.Fatalf("worker=%+v err=%v, want %+v", worker, err, tc.wantWorker)
+			if err != nil || worker != codexAstra {
+				t.Fatalf("worker=%+v err=%v, want %+v", worker, err, codexAstra)
 			}
 			critic, err := eng.routeReviewForTask("critic", tc.task, "", tc.quota, worker.Family)
 			if err != nil || critic != agyOpusSeat {
@@ -697,35 +700,80 @@ func TestProductionFleetD19Routing(t *testing.T) {
 			}
 			// As in dual review, exclude the worker but only prefer to avoid 5B.
 			spec, err := eng.routeReviewWithPreference("spec_critic", tc.task, "", tc.quota, []string{critic.Family}, worker.Family)
-			if err != nil || spec != tc.want5A {
-				t.Fatalf("5A=%+v err=%v, want %+v", spec, err, tc.want5A)
+			if err != nil || spec != agyOpusSeat {
+				t.Fatalf("5A=%+v err=%v, want %+v", spec, err, agyOpusSeat)
 			}
 		})
 	}
 
-	t.Run("D137_audit_low_neon", func(t *testing.T) {
-		task := feature
-		task.SecurityAudit = true
-		if worker, err := eng.routeWorkerForTask(task, lowNeon, nil); err != errQuota || worker != (runtime.Seat{}) {
-			t.Fatalf("audit worker=%+v err=%v, want errQuota rather than OpenAI fallback", worker, err)
+	audit := feature
+	audit.SecurityAudit = true
+	pinnedNeon := feature
+	pinnedNeon.Preferred = key(agyNeonSeat)
+	for _, tc := range []struct {
+		name  string
+		task  book.Task
+		quota map[string]int
+	}{
+		{"D137_audit", audit, funded},
+		{"D137_audit_low_neon", audit, lowNeon},
+		{"pinned_neon", pinnedNeon, funded},
+		{"no_worker", feature, lowCodex},
+		{"no_independent_critic", feature, lowOpus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if worker, err := eng.routeWorkerForTask(tc.task, tc.quota, nil); err != errQuota || worker != (runtime.Seat{}) {
+				t.Fatalf("worker=%+v err=%v, want errQuota", worker, err)
+			}
+		})
+	}
+
+	// Neon must not become a reserve when Opus is out or excluded by independence.
+	for _, role := range []string{"critic", "spec_critic", "spec_review", "arbiter"} {
+		t.Run(role+"_no_neon_fallback", func(t *testing.T) {
+			seat, err := eng.routeReviewForTask(role, feature, "", funded, codexAstra.Family)
+			if err != nil || seat != agyOpusSeat {
+				t.Fatalf("feature seat=%+v err=%v, want %+v", seat, err, agyOpusSeat)
+			}
+			seat, err = eng.routeReviewForTask(role, feature, "", lowOpus, codexAstra.Family)
+			if err != errQuota || seat != (runtime.Seat{}) {
+				t.Fatalf("low Opus seat=%+v err=%v, want errQuota", seat, err)
+			}
+			seat, err = eng.routeReviewForTask(role, audit, "", funded, agyOpusSeat.Family)
+			if err != errQuota || seat != (runtime.Seat{}) {
+				t.Fatalf("audit seat=%+v err=%v, want errQuota", seat, err)
+			}
+		})
+	}
+	t.Run("deadlock", func(t *testing.T) {
+		seat, err := eng.routeReviewForTask("arbiter", feature, "", funded, codexAstra.Family, agyOpusSeat.Family)
+		if err != errQuota || seat != (runtime.Seat{}) {
+			t.Fatalf("arbiter=%+v err=%v, want errQuota", seat, err)
 		}
 	})
 
-	// The Neon team lead authored the plan and cannot review it at Stage 3.
-	lowCodex := maps.Clone(funded)
-	lowCodex[key(codexAstra)] = 4
+	// A non-Google author tests the shield independently of author exclusion.
+	t.Run("stage3_no_neon_fallback", func(t *testing.T) {
+		seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, lowOpus, []string{codexAstra.Family}, false)
+		assertFaultCode(t, err, "QUOTA_EMPTY")
+		if seat != (runtime.Seat{}) {
+			t.Fatalf("unexpected Stage 3 fallback: %+v", seat)
+		}
+	})
 	for _, tc := range []struct {
-		name  string
-		quota map[string]int
-		audit bool
-		want  runtime.Seat
+		name   string
+		quota  map[string]int
+		author string
+		audit  bool
+		want   runtime.Seat
 	}{
-		{"stage3_codex_before_opus", funded, false, codexAstra},
-		{"stage3_audit", funded, true, agyOpusSeat},
-		{"stage3_low_codex", lowCodex, false, agyOpusSeat},
+		{"stage3_codex_before_opus", funded, agyNeonSeat.Family, false, codexAstra},
+		{"stage3_codex_author", funded, codexAstra.Family, false, agyOpusSeat},
+		{"stage3_audit", funded, agyNeonSeat.Family, true, agyOpusSeat},
+		{"stage3_low_codex", lowCodex, agyNeonSeat.Family, false, agyOpusSeat},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, tc.quota, []string{agyNeonSeat.Family}, tc.audit)
+			seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, tc.quota, []string{tc.author}, tc.audit)
 			if err != nil || seat != tc.want {
 				t.Fatalf("Stage 3=%+v err=%v, want %+v", seat, err, tc.want)
 			}

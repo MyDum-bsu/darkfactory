@@ -274,10 +274,10 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	}
 	wantProviders := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
-		"worker":      {"codex", "agy/gemini-4-neon"},
-		"critic":      {"agy/claude-opus-5.5", "agy/gemini-4-neon"},
-		"spec_review": {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
-		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
+		"worker":      {"codex"},
+		"critic":      {"agy/claude-opus-5.5"},
+		"spec_review": {"agy/claude-opus-5.5", "codex"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex"},
 	}
 	wantAgy := filepath.Join(fakeHome, ".local", "bin", "agy-persistent")
 	byID := map[string]enrollment{}
