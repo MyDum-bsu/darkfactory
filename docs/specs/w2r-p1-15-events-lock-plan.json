@@ -1,0 +1,28 @@
+{
+  "plan_id": "w2r-p1-15-events-lock-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Eliminate pre-existing Book.EventsSince global b.mu.Lock() starvation and 11s full double-JSON scan on 106k-row book.db while preserving 100% genesis SHA-256 chain verification from seq=1, propagate r.Context() in /api/factory-events, and warm live.View(0) on dfc serve startup so W2-R Phase 1 passes strict D15 <= 10.0s live cutover.",
+  "spec_path": "docs/specs/w2r-p1-15-events-lock-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2R-P1-15",
+      "title": "W2R-P1-15: Lock-free RO EventsSinceContext, telemetry fast-path with full genesis SHA-256 check, and serve View(0) warmup",
+      "dod": "Per docs/specs/w2r-p1-15-events-lock-spec.md (W2R-P1-15): (1) In v3/internal/book/book.go and events.go, add EventsSinceContext and InspectCursorContext (keeping EventsSince/InspectCursor wrappers) backed by a lazily-opened, identity-verified read-only SQLite WAL pool (b.roDB guarded by separate b.roMu, closed in Book.Close, zero extra FDs in Open/OpenExisting, safe fallback to b.mu+b.db when b.path is empty) so /api/factory-events never blocks b.mu (View/Change); (2) In events.go, preserve 100% full genesis-to-head SHA-256 chain verification (seq, ts, prev, digest) on every row, check ctx.Err() promptly, and add sound needsFullEventDecode byte-marker fast path (skipping decodePatch/applyPatch on non-event telemetry rows while validating json.Valid + JSON object shape and falling back on Tasks/Questions/SpecReviews/Decisions/decision_revoke:/decision_expire:/null/\\u); (3) In v3/internal/api/server.go, pass r.Context() into serveFactoryEvents -> db.EventsSinceContext and return cleanly on context cancellation/deadline without spurious 503; (4) In v3/cmd/df3/main.go, warm live.View(0) before srv.ListenAndServe() without failing startup on corrupt Book; (5) Add unit, tamper, lock-free concurrency, context-cancellation, FD/Close lifecycle, scale, HTTP, and serve warmup tests in events_test.go, server_test.go, and serve_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/api/... ./cmd/df3/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/book/book.go",
+        "v3/internal/book/events.go",
+        "v3/internal/book/events_test.go",
+        "v3/internal/api/server.go",
+        "v3/internal/api/server_test.go",
+        "v3/cmd/df3/main.go",
+        "v3/cmd/df3/serve_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    }
+  ]
+}
