@@ -1,0 +1,68 @@
+{
+  "plan_id": "wave2-a1-opencode-go-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Wire paid OpenCode Go DeepSeek seats (opencode-go/deepseek-v4.1-flash primary, v4-pro heavy toggle) into dfc runtime, pi-runner (x-opencode-session without --no-session), Stage 3 bwrap-ro sandbox, quota collector (min rolling/weekly/monthly with fail-closed feed & 0600 auth.json fallback), D-144 engine routing matrix (quick, feature when Codex <20%, 5A spec_critic, 2nd 5B critic, never teamlead/arbiter/hardened 5B), and 1-line Lego enabled toggle in fleet-prod.json & generate-fleet.sh (parking Devin Free per D-141 while preserving AGY Gemini 7d shield per D-143).",
+  "spec_path": "docs/specs/wave2-a1-opencode-go-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2A1-01",
+      "title": "W2A1-01: Add paid opencode-go DeepSeek seats, D-144 eligibility, pi-runner x-opencode-session safety & Stage 3 bwrap-ro routing",
+      "dod": "Per docs/specs/wave2-a1-opencode-go-spec.md (W2A1-01): (1) In v3/internal/runtime/policy.go, add {pi, deepseek, deepseek-v4.1-flash} and {pi, deepseek, deepseek-v4-pro} to pool (keeping devin and deepseek-v4.1-flash-free), allow paid opencode-go DeepSeek seats for spec_review (keeping deepseek-v4.1-flash-free false), and reject Family==deepseek for teamlead and arbiter per D-144; (2) In v3/internal/runtime/cli.go, map deepseek-v4.1-flash and deepseek-v4-pro to opencode-go/<model> in PiModelSpec (keeping deepseek-v4.1-flash-free -> opencode-zen/deepseek-v4.1-flash-free); (3) In ops/bin/pi-runner, omit --no-session when PERSISTENT==0 and MODEL targets opencode-go/* so Pi sends x-opencode-session (preserving --no-session for other non-persistent providers); (4) In v3/internal/specreview/sandbox.go, route eligible pi/deepseek/* seats through pi-runner --sandbox bwrap-ro using runtime.PiModelSpec(spec.Seat) (and omit --no-session in fallback case pi for opencode-go/*); (5) Update/add tests in persist_test.go, bwrap_linux_test.go, and specreview_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./internal/specreview/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/runtime/policy.go",
+        "v3/internal/runtime/cli.go",
+        "v3/internal/specreview/sandbox.go",
+        "ops/bin/pi-runner",
+        "v3/internal/runtime/persist_test.go",
+        "v3/internal/runtime/bwrap_linux_test.go",
+        "v3/internal/specreview/specreview_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2A1-02",
+      "title": "W2A1-02: Bind paid opencode-go seats to OpenCode Go quota (min rolling/weekly/monthly) & implement D-144 engine routing matrix",
+      "dod": "Per docs/specs/wave2-a1-opencode-go-spec.md (W2A1-02): (1) In v3/internal/engine/windows.go, support provider==opencode-go alongside opencode in usagePercent (min rolling/weekly/monthly across modern and legacy shapes); (2) In v3/internal/engine/collector.go, bind pi/deepseek-v4.1-flash and pi/deepseek-v4-pro to explicit per-seat headers/remaining -> dedicated opencode-go/opencode probe, opencode-usage --json, or fresh <=5m ~/.local/state/darkfactory/opencode-usage.json (failing closed if configured probe/cmd/file exists and is stale/invalid) -> 0600 regular ~/.pi/agent/auth.json opencode-go.key presence fallback (100, zero secret logging) ONLY when no probe/cmd/file exists, without returning early when pi-usage.json is absent, while keeping pi/deepseek-v4.1-flash-free strictly isolated; (3) In v3/internal/engine/quota.go, enforce D-144 routing: quick workers prefer pi/deepseek-v4.1-flash, feature workers prefer pi/deepseek-v4.1-flash when Codex <20% and DeepSeek >=5%, hardened profile excludes DeepSeek on worker (without ExternalSandbox) and unconditionally excludes DeepSeek on critic (5B); (4) Add comprehensive tests in collector_test.go and quota_test.go; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/windows.go",
+        "v3/internal/engine/collector.go",
+        "v3/internal/engine/quota.go",
+        "v3/internal/engine/collector_test.go",
+        "v3/internal/engine/quota_test.go"
+      ],
+      "deps": [
+        "W2A1-01"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2A1-03",
+      "title": "W2A1-03: Add 1-line Lego enabled seat toggle in generate-fleet.sh and enroll paid pi/deepseek-v4.1-flash in fleet-prod.json",
+      "dod": "Per docs/specs/wave2-a1-opencode-go-spec.md (W2A1-03): (1) In v3/ops/cutover/generate-fleet.sh, support optional JSON boolean enabled (default true, fail-closed on non-bool) on seats[] entries, omitting enabled:false seats from generated YAML and failing closed if role_providers references any disabled/unenrolled seat while keeping >=2 active families; (2) In v3/ops/cutover/fleet-prod.json, enable pi/deepseek/deepseek-v4.1-flash alongside opus/neon/codex, keep devin/swe-2.1 and pi/deepseek-v4-pro documented with enabled:false (D-141 1-line Lego toggles), preserve AGY Gemini 7d shield (teamlead only), and set role_providers per D-144 (worker=[codex, pi/deepseek-v4.1-flash], spec_critic=[pi/deepseek-v4.1-flash, agy/claude-opus-5.5], critic=[agy/claude-opus-5.5, pi/deepseek-v4.1-flash], spec_review=[pi/deepseek-v4.1-flash, agy/claude-opus-5.5, codex], arbiter=[agy/claude-opus-5.5, codex]); (3) Update portfolio_test.go, cutover_test.go, and quota_test.go for the 4 active seats, Lego toggle validation, and D-144 fleet routing; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/engine/... ./internal/specreview/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/ops/cutover/generate-fleet.sh",
+        "v3/cmd/df3/portfolio_test.go",
+        "v3/cmd/df3/cutover_test.go",
+        "v3/internal/engine/quota_test.go"
+      ],
+      "deps": [
+        "W2A1-02"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    }
+  ]
+}
