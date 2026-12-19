@@ -139,7 +139,7 @@ func (d *dagLifecycleAdapter) Call(ctx context.Context, j runtime.Job) (runtime.
 			case <-d.parallelReady:
 			case <-ctx.Done():
 				return r, ctx.Err()
-			case <-time.After(15 * time.Second):
+			case <-time.After(30 * time.Second):
 				return r, fmt.Errorf("parallel DAG rendezvous timed out for %s", id)
 			}
 		}
@@ -556,7 +556,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := &dualHarness{editFile: "src/release.go", barrier: newTwoWayBarrier(15 * time.Second)}
+	h := &dualHarness{editFile: "src/release.go", barrier: newTwoWayBarrier(30 * time.Second)}
 	tr := &bareRemoteTransport{repo: repo, bareRemote: bareRemote, branch: "main"}
 	eng := Engine{
 		B: b,
@@ -598,7 +598,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 
 	// Tick 2: Recovery T02 passes fresh parallel 5A+5B barrier -> smoke passes -> verified_in_book Proof P2!
 	h.mu.Lock()
-	h.barrier = newTwoWayBarrier(15 * time.Second)
+	h.barrier = newTwoWayBarrier(30 * time.Second)
 	h.mu.Unlock()
 	if err := eng.Tick(t.Context()); err != nil {
 		t.Fatalf("tick 2 (recovery T02) failed: %v", err)

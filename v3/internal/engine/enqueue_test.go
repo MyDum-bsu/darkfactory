@@ -1355,6 +1355,7 @@ func TestEnqueueReviewBundleContinuityAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("production_disallows_tmp_candidate_store", func(t *testing.T) {
+		t.Setenv("TMPDIR", "/tmp")
 		env, planRel, _, _, _, sr, _, _ := setupCandidateCase(t, "w2r-p1-10-notmp", false)
 		cfg := env.cfg()
 		cfg.StoreDir = ""

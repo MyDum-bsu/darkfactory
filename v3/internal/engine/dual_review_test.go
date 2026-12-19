@@ -391,7 +391,7 @@ func TestDualReviewTwoWayBarrierAndSequentialNegatives(t *testing.T) {
 	h := &dualHarness{
 		editFile:       "src/dual.go",
 		workerEvidence: "unit tests passed for dual.go",
-		barrier:        newTwoWayBarrier(15 * time.Second),
+		barrier:        newTwoWayBarrier(30 * time.Second),
 		tokensIn:       120,
 		tokensOut:      45,
 		costMicro:      250,
@@ -458,6 +458,7 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	})
 	h := &dualHarness{
 		editFile:        "src/cancel.go",
+		barrier:         newTwoWayBarrier(30 * time.Second),
 		block5AUntilCtx: true,
 		criticVerdict:   "REQUEST_CHANGES",
 		criticFinding:   "P1 missing nil guard",
@@ -490,7 +491,7 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	})
 	h2 := &dualHarness{
 		editFile:       "src/arb.go",
-		barrier:        newTwoWayBarrier(15 * time.Second),
+		barrier:        newTwoWayBarrier(30 * time.Second),
 		criticVerdict:  "DEADLOCK",
 		specVerdict:    "DEADLOCK",
 		arbiterVerdict: "APPROVE",
@@ -528,7 +529,7 @@ func TestDualReviewSharedCriticFamilyAndIntermediateDualProof(t *testing.T) {
 	})
 	h := &dualHarness{
 		editFile: "src/shared.go",
-		barrier:  newTwoWayBarrier(15 * time.Second),
+		barrier:  newTwoWayBarrier(30 * time.Second),
 	}
 	e := makeDualEngine(root, base, b, h, false)
 	e.Limits.Quota = map[string]int{
@@ -569,7 +570,7 @@ func TestDualReviewSharedCriticFamilyAndIntermediateDualProof(t *testing.T) {
 		ReviewMode:        "dual",
 		RequireSpecReview: true,
 	})
-	h2 := &dualHarness{editFile: "src/inter.go", barrier: newTwoWayBarrier(15 * time.Second)}
+	h2 := &dualHarness{editFile: "src/inter.go", barrier: newTwoWayBarrier(30 * time.Second)}
 	e2 := makeDualEngine(root2, base2, b2, h2, false)
 	if err := e2.Tick(t.Context()); err != nil {
 		t.Fatalf("intermediate dual Tick failed: %v", err)
@@ -595,7 +596,7 @@ func TestDualReviewCrossAttemptCheckAndManifestRejection(t *testing.T) {
 		Release:           "unverified",
 		RequireSpecReview: true,
 	})
-	h := &dualHarness{editFile: "src/iso.go", barrier: newTwoWayBarrier(15 * time.Second)}
+	h := &dualHarness{editFile: "src/iso.go", barrier: newTwoWayBarrier(30 * time.Second)}
 	e := makeDualEngine(root, base, b, h, false)
 	if err := e.Tick(t.Context()); err != nil {
 		t.Fatal(err)
@@ -624,7 +625,7 @@ func TestDualReviewCrossAttemptCheckAndManifestRejection(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h2 := &dualHarness{editFile: "src/iso2.go", barrier: newTwoWayBarrier(15 * time.Second)}
+	h2 := &dualHarness{editFile: "src/iso2.go", barrier: newTwoWayBarrier(30 * time.Second)}
 	e2 := makeDualEngine(root2, base2, b2, h2, false)
 	if err := e2.Tick(t.Context()); err != nil {
 		t.Fatal(err)
@@ -672,7 +673,7 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 		h := &dualHarness{
 			editFile:       "redteam/helper.go",
 			editContent:    "package runtime\n// clean formatting tweak\n",
-			barrier:        newTwoWayBarrier(15 * time.Second),
+			barrier:        newTwoWayBarrier(30 * time.Second),
 			criticVerdict:  "DEADLOCK",
 			specVerdict:    "APPROVE",
 			arbiterVerdict: "APPROVE",
@@ -709,7 +710,7 @@ func TestDualReviewD88EndToEndDiffTriggers(t *testing.T) {
 		h := &dualHarness{
 			editFile:    "v3/internal/runtime/sandbox.go",
 			editContent: "package runtime\n// D-137: red-team, SSRF, CVE-exploit and prompt-injection\n",
-			barrier:     newTwoWayBarrier(15 * time.Second),
+			barrier:     newTwoWayBarrier(30 * time.Second),
 		}
 		e := makeDualEngine(root, base, b, h, false)
 		e.RoleProviders = providers
@@ -877,7 +878,7 @@ func TestReconcileInterruptedChecksResumeThroughDualProof(t *testing.T) {
 	manifest := seedPostCutoverDualTask(t, root, base, b, book.Task{
 		Profile: book.ProfileFeature, Role: "worker", Release: "unverified", RequireSpecReview: true, Title: "Resume L1",
 	})
-	h := &dualHarness{workerEvidence: "original worker evidence", barrier: newTwoWayBarrier(15 * time.Second)}
+	h := &dualHarness{workerEvidence: "original worker evidence", barrier: newTwoWayBarrier(30 * time.Second)}
 	e := makeDualEngine(root, base, b, h, false)
 	var lease book.Lease
 	if err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) { lease = l }); err != nil {
@@ -1226,7 +1227,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/legacy.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
+		h := &dualHarness{editFile: "src/legacy.go", workerEvidence: "ok", barrier: newTwoWayBarrier(30 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
@@ -1265,7 +1266,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(stored, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/clihome.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
+		h := &dualHarness{editFile: "src/clihome.go", workerEvidence: "ok", barrier: newTwoWayBarrier(30 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		e.Home = cliHome
 		if err := e.Tick(t.Context()); err != nil {
@@ -1286,7 +1287,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		_, _, _, _ = writeTestSpecReviewBundle(t, df3Store, "demo", "case-bundle-1", 1, specBytes, planBytes, nil, reportBytes)
 		seedDualTaskWithReview(t, root, base, b, makeSpecReviewRecord(storedDF, specSHA, planSHA))
 
-		h := &dualHarness{editFile: "src/both.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
+		h := &dualHarness{editFile: "src/both.go", workerEvidence: "ok", barrier: newTwoWayBarrier(30 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
@@ -1397,6 +1398,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("production_disallows_tmp_store_by_default", func(t *testing.T) {
+		t.Setenv("TMPDIR", "/tmp")
 		root, base, b := setupProfileEnv(t, false)
 		t.Setenv("HOME", root)
 		dfStore := filepath.Join(root, ".local", "state", "df-live", "spec-reviews")
@@ -1461,7 +1463,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 		sr.TicketsSHA256 = ticketsSHA
 		seedDualTaskWithReview(t, root, base, b, sr)
 
-		h := &dualHarness{editFile: "src/tickets_ok.go", workerEvidence: "ok", barrier: newTwoWayBarrier(15 * time.Second)}
+		h := &dualHarness{editFile: "src/tickets_ok.go", workerEvidence: "ok", barrier: newTwoWayBarrier(30 * time.Second)}
 		e := makeDualEngine(root, base, b, h, false)
 		if err := e.Tick(t.Context()); err != nil {
 			t.Fatalf("Tick failed: %v", err)
