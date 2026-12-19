@@ -1427,13 +1427,13 @@ meter.Wait::-webkit-meter-optimum-value {
 .nowLabel {
   font-size: 0.9rem;
 }
-@keyframes df3Spin {
+@keyframes dfSpin {
   to {
     transform: rotate(360deg);
   }
 }
 .spin {
-  animation: df3Spin 0.8s linear infinite;
+  animation: dfSpin 0.8s linear infinite;
 }
 .guardBanner {
   padding: 0;

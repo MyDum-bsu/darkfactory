@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+const TEST_OWNER_KEY = process.env.DF_TEST_KEY || process.env.DF3_TEST_KEY!;
 for (const [width, height] of [
   [390, 844],
   [1440, 960],
@@ -37,7 +38,7 @@ for (const [width, height] of [
         ).toBe(width);
         expect(errors).toEqual([]);
         await page.screenshot({
-          path: `/tmp/df3-visual-audit/${pageName}-${width}-${theme}.png`,
+          path: `/tmp/df-visual-audit/${pageName}-${width}-${theme}.png`,
         });
       });
 test("map transport and drawer", async ({ page }) => {
@@ -156,7 +157,7 @@ test("observatory schema intake, machines fleet cards, and task decision control
 
   await page.goto("/?page=map");
   await page.getByLabel("Настройки").click();
-  await page.getByLabel("Ключ владельца").fill(process.env.DF3_TEST_KEY!);
+  await page.getByLabel("Ключ владельца").fill(TEST_OWNER_KEY);
   await page.getByText("Применить").click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
@@ -181,7 +182,7 @@ test("observatory schema intake, machines fleet cards, and task decision control
 test("authenticated owner", async ({ page }) => {
   await page.goto("/?page=book");
   await page.getByLabel("Настройки").click();
-  await page.getByLabel("Ключ владельца").fill(process.env.DF3_TEST_KEY!);
+  await page.getByLabel("Ключ владельца").fill(TEST_OWNER_KEY);
   await page.getByText("Применить").click();
   await page.getByText("Новая просьба").click();
   await page.locator("textarea").fill("Контроль спектра");
@@ -249,7 +250,7 @@ test("queue Pro/Simple toggle, explainer popover, live elapsed age, refresh, and
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(150);
     await page.screenshot({
-      path: `/tmp/df3-visual-audit/queue-pro-${width}-graphite.png`,
+      path: `/tmp/df-visual-audit/queue-pro-${width}-graphite.png`,
     });
 
     // Switch back to Простой cleanly
@@ -428,4 +429,233 @@ test("scorecard tab consumes /api/scorecard, switches windows, and shows telemet
   await expect(page.locator('[data-role="arbiter"]')).toContainText(
     "1 (100.0%)",
   );
+});
+
+test("owner key copy uses DF_OWNER_KEY across settings and inline auth", async ({
+  page,
+}) => {
+  await page.goto("/?page=map");
+  await page.getByLabel("Настройки").click();
+  await expect(page.getByLabel("Ключ владельца")).toHaveAttribute(
+    "placeholder",
+    "DF_OWNER_KEY",
+  );
+  await expect(page.getByRole("dialog")).not.toContainText("DF3_OWNER_KEY");
+  await page.keyboard.press("Escape");
+
+  await page.goto("/?mode=live");
+  await expect(page.locator(".authCard")).toBeVisible();
+  await expect(page.locator(".authCard")).toContainText("DF_OWNER_KEY");
+  await expect(page.locator(".authCard")).not.toContainText("DF3_OWNER_KEY");
+  await page.getByLabel("Ключ владельца").fill("invalid-owner-key");
+  await page.getByRole("button", { name: "Войти" }).click();
+  await expect(page.getByRole("alert")).toContainText("DF_OWNER_KEY");
+  await expect(page.getByRole("alert")).not.toContainText("DF3_OWNER_KEY");
+});
+
+test("legacy df3_owner_key migrates on reload and Remember=true login retires legacy slot", async ({
+  page,
+}) => {
+  const readSlots = () =>
+    page.evaluate(() => ({
+      canonical: localStorage.getItem("df_owner_key"),
+      legacy: localStorage.getItem("df3_owner_key"),
+    }));
+
+  // 1. Legacy-only storage migrates to df_owner_key on reload without re-entering the key
+  await page.goto("/?page=map");
+  await page.evaluate((key) => {
+    localStorage.removeItem("df_owner_key");
+    localStorage.setItem("df3_owner_key", key);
+  }, TEST_OWNER_KEY);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  await expect.poll(readSlots).toEqual({
+    canonical: TEST_OWNER_KEY,
+    legacy: null,
+  });
+
+  // Second reload authenticates from canonical df_owner_key alone
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  expect(await readSlots()).toEqual({
+    canonical: TEST_OWNER_KEY,
+    legacy: null,
+  });
+
+  // 2. Canonical df_owner_key takes precedence over a stale legacy slot and retires it
+  await page.evaluate((key) => {
+    localStorage.setItem("df_owner_key", key);
+    localStorage.setItem("df3_owner_key", "stale-legacy-key");
+  }, TEST_OWNER_KEY);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  await expect.poll(readSlots).toEqual({
+    canonical: TEST_OWNER_KEY,
+    legacy: null,
+  });
+
+  // 3. Remember=true login writes df_owner_key and retires stale df3_owner_key
+  await page.evaluate(() => {
+    localStorage.removeItem("df_owner_key");
+    localStorage.setItem("df3_owner_key", "stale-legacy-key");
+  });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
+  await page.getByLabel("Настройки").click();
+  const remember = page.getByLabel("Запомнить ключ в браузере");
+  await expect(remember).toBeChecked();
+  await page.getByLabel("Ключ владельца").fill(TEST_OWNER_KEY);
+  await page.getByRole("button", { name: "Применить" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  expect(await readSlots()).toEqual({
+    canonical: TEST_OWNER_KEY,
+    legacy: null,
+  });
+});
+
+test("Remember=false opt-out clears both df_owner_key and df3_owner_key", async ({
+  page,
+}) => {
+  const readSlots = () =>
+    page.evaluate(() => ({
+      canonical: localStorage.getItem("df_owner_key"),
+      legacy: localStorage.getItem("df3_owner_key"),
+    }));
+
+  await page.goto("/?page=map");
+  await page.evaluate(() => {
+    localStorage.setItem("df_owner_key", "stale-canonical-key");
+    localStorage.setItem("df3_owner_key", "stale-legacy-key");
+  });
+  await page.getByLabel("Настройки").click();
+  const remember = page.getByLabel("Запомнить ключ в браузере");
+  await remember.uncheck();
+  await expect(remember).not.toBeChecked();
+  await page.getByLabel("Ключ владельца").fill(TEST_OWNER_KEY);
+  await page.getByRole("button", { name: "Применить" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  expect(await readSlots()).toEqual({
+    canonical: null,
+    legacy: null,
+  });
+
+  // Reloading drops the non-persisted session
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
+  expect(await readSlots()).toEqual({
+    canonical: null,
+    legacy: null,
+  });
+});
+
+test("logout clears both df_owner_key and df3_owner_key", async ({ page }) => {
+  const readSlots = () =>
+    page.evaluate(() => ({
+      canonical: localStorage.getItem("df_owner_key"),
+      legacy: localStorage.getItem("df3_owner_key"),
+    }));
+
+  await page.goto("/?page=map");
+  await page.getByLabel("Настройки").click();
+  await page.getByLabel("Ключ владельца").fill(TEST_OWNER_KEY);
+  await page.getByRole("button", { name: "Применить" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+
+  // Seed a leftover legacy slot alongside canonical before logging out
+  await page.evaluate(() => {
+    localStorage.setItem("df3_owner_key", "leftover-legacy-key");
+  });
+  await page.getByLabel("Настройки").click();
+  await expect(page.getByRole("dialog")).toContainText("Доступ владельца активен");
+  await page.getByRole("button", { name: "Выйти" }).click();
+  await expect(page.getByRole("dialog")).not.toContainText(
+    "Доступ владельца активен",
+  );
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
+  expect(await readSlots()).toEqual({
+    canonical: null,
+    legacy: null,
+  });
+
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
+  expect(await readSlots()).toEqual({
+    canonical: null,
+    legacy: null,
+  });
+});
+
+test("mini-app stays isolated from df_owner_key and df3_owner_key", async ({
+  page,
+}) => {
+  const readSlots = () =>
+    page.evaluate(() => ({
+      canonical: localStorage.getItem("df_owner_key"),
+      legacy: localStorage.getItem("df3_owner_key"),
+    }));
+
+  await page.goto("/?page=map");
+  const demoStateResp = await page.request.get("/api/state?mode=demo");
+  expect(demoStateResp.status()).toBe(200);
+  const demoState = await demoStateResp.json();
+
+  const seenAuthHeaders: string[] = [];
+  await page.route("**/miniapp/api/state*", async (route) => {
+    seenAuthHeaders.push(route.request().headers()["authorization"] ?? "");
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ...demoState, Writable: false }),
+    });
+  });
+
+  // Case 1: Only legacy df3_owner_key exists -> mini-app MUST NOT read, send, or migrate it
+  await page.evaluate((key) => {
+    localStorage.removeItem("df_owner_key");
+    localStorage.setItem("df3_owner_key", key);
+  }, TEST_OWNER_KEY);
+  await page.goto("/miniapp/#tgWebAppData=mini-test-token");
+  await expect(page.locator("main")).toBeVisible();
+  expect(seenAuthHeaders.length).toBeGreaterThan(0);
+  for (const auth of seenAuthHeaders) {
+    expect(auth).toBe("tma mini-test-token");
+    expect(auth).not.toContain("Bearer");
+    expect(auth).not.toContain(TEST_OWNER_KEY);
+  }
+  expect(await readSlots()).toEqual({
+    canonical: null,
+    legacy: TEST_OWNER_KEY,
+  });
+
+  // Settings in mini-app hides owner-key login/logout controls
+  await page.getByLabel("Настройки").click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByLabel("Ключ владельца")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Выйти" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  // Case 2: Both df_owner_key and df3_owner_key exist -> mini-app leaves both untouched and never sends Bearer
+  seenAuthHeaders.length = 0;
+  await page.evaluate((key) => {
+    localStorage.setItem("df_owner_key", key);
+    localStorage.setItem("df3_owner_key", "legacy-secret-value");
+  }, TEST_OWNER_KEY);
+  await page.goto("/miniapp/#tgWebAppData=mini-test-token-2");
+  await expect(page.locator("main")).toBeVisible();
+  expect(seenAuthHeaders.length).toBeGreaterThan(0);
+  for (const auth of seenAuthHeaders) {
+    expect(auth).toBe("tma mini-test-token-2");
+    expect(auth).not.toContain("Bearer");
+    expect(auth).not.toContain(TEST_OWNER_KEY);
+    expect(auth).not.toContain("legacy-secret-value");
+  }
+  expect(await readSlots()).toEqual({
+    canonical: TEST_OWNER_KEY,
+    legacy: "legacy-secret-value",
+  });
 });

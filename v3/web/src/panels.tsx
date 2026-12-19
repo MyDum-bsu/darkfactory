@@ -206,7 +206,7 @@ function FleetSummary({
                   ) : (
                     <p className="hostOffline">
                       Замер ещё не поступал. Запустите{" "}
-                      <code>df3 meter</code> на узле.
+                      <code>dfc meter</code> на узле.
                     </p>
                   )}
                 </div>

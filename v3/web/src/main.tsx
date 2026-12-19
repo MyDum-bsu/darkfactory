@@ -76,7 +76,8 @@ import { ScorecardContent } from "./scorecard";
 import { Switch, Status } from "./controls";
 export { useUI, mini, Switch, Empty, Status };
 
-const OWNER_KEY_STORAGE = "df3_owner_key";
+const OWNER_KEY_STORAGE = "df_owner_key";
+const LEGACY_OWNER_KEY_STORAGE = "df3_owner_key";
 const tabs = {
   map: ["Схема", Workflow],
   queue: ["Очередь", ListOrdered],
@@ -105,9 +106,29 @@ const writeStorage = (key: string, val: string) => {
   try {
     if (val) localStorage.setItem(key, val);
     else localStorage.removeItem(key);
+    return true;
   } catch {
     // ignore storage restrictions
+    return false;
   }
+};
+const readOwnerKey = () => {
+  if (mini) return "";
+  return (
+    readStorage(OWNER_KEY_STORAGE) ||
+    readStorage(LEGACY_OWNER_KEY_STORAGE)
+  );
+};
+const persistOwnerKey = (nextKey: string) => {
+  if (mini) return;
+  if (nextKey) {
+    if (writeStorage(OWNER_KEY_STORAGE, nextKey)) {
+      writeStorage(LEGACY_OWNER_KEY_STORAGE, "");
+    }
+    return;
+  }
+  writeStorage(OWNER_KEY_STORAGE, "");
+  writeStorage(LEGACY_OWNER_KEY_STORAGE, "");
 };
 const initial = url.searchParams.get("page") || readStorage("start");
 function pref(name: string, fallback: string): [string, (v: string) => void] {
@@ -201,7 +222,7 @@ function App() {
     [size, setSize] = pref("size", "100"),
     [start, setStart] = pref("start", "map"),
     [data, setData] = useState(url.searchParams.get("mode") || ""),
-    [token, setToken] = useState(() => (mini ? "" : readStorage(OWNER_KEY_STORAGE))),
+    [token, setToken] = useState(readOwnerKey),
     [rememberKey, setRememberKey] = useState(true),
     [authError, setAuthError] = useState(""),
     [authBusy, setAuthBusy] = useState(false),
@@ -308,6 +329,18 @@ function App() {
           : live.data,
     marks = live.data?.History ?? [],
     idx = at ? marks.findLastIndex((m) => m.At <= at) : marks.length - 1;
+
+  useEffect(() => {
+    if (mini || !token || !live.data) return;
+    if (live.data.Demo && !live.data.Writable) return;
+    const canonical = readStorage(OWNER_KEY_STORAGE);
+    const legacy = readStorage(LEGACY_OWNER_KEY_STORAGE);
+    if (!canonical && legacy === token) {
+      persistOwnerKey(token);
+    } else if (canonical === token && legacy) {
+      writeStorage(LEGACY_OWNER_KEY_STORAGE, "");
+    }
+  }, [token, live.data]);
 
   useEffect(() => {
     if (!data && live.data) {
@@ -427,6 +460,7 @@ function App() {
     persist: boolean,
     closeModal: boolean,
   ) => {
+    if (mini) return;
     const cleaned = rawKey.trim();
     if (!cleaned) {
       setAuthError("Введите ключ владельца.");
@@ -436,8 +470,7 @@ function App() {
     setAuthError("");
     try {
       const nextState = await fetchState(0, cleaned);
-      if (persist) writeStorage(OWNER_KEY_STORAGE, cleaned);
-      else writeStorage(OWNER_KEY_STORAGE, "");
+      persistOwnerKey(persist ? cleaned : "");
       const nextAuth = "Bearer " + cleaned;
       const nextMode = data || (nextState.Demo ? "demo" : "live");
       client.setQueryData(["state", data, from, nextAuth], nextState);
@@ -447,14 +480,15 @@ function App() {
       setToken(cleaned);
       if (closeModal) close();
     } catch {
-      setAuthError("Ключ отклонён сервером. Проверьте DF3_OWNER_KEY.");
+      setAuthError("Ключ отклонён сервером. Проверьте DF_OWNER_KEY.");
     } finally {
       setAuthBusy(false);
     }
   };
 
   const logoutOwner = () => {
-    writeStorage(OWNER_KEY_STORAGE, "");
+    if (mini) return;
+    persistOwnerKey("");
     setToken("");
     setAuthError("");
     client.clear();
@@ -650,7 +684,7 @@ function App() {
                       name="key"
                       type="password"
                       autoComplete="off"
-                      placeholder={token ? "•••••••• (введите новый для замены)" : "DF3_OWNER_KEY"}
+                      placeholder={token ? "•••••••• (введите новый для замены)" : "DF_OWNER_KEY"}
                     />
                   </label>
                   <label className="checkRow">
@@ -692,7 +726,7 @@ function App() {
               </div>
               <p>
                 Рабочая книга защищена ключом. Введите{" "}
-                <code>DF3_OWNER_KEY</code>, чтобы открыть живую обсерваторию.
+                <code>DF_OWNER_KEY</code>, чтобы открыть живую обсерваторию.
               </p>
             </div>
             <form
