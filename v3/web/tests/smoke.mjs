@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-const home = await mkdtemp(join(tmpdir(), "df3-smoke-")),
+const home = await mkdtemp(join(tmpdir(), "df-smoke-")),
   addr = "127.0.0.1:17319",
   base = "http://" + addr,
   children = [],
@@ -16,7 +16,7 @@ const home = await mkdtemp(join(tmpdir(), "df3-smoke-")),
   machine = key();
 const launch = (args, extra) => {
   const child = spawn(
-    new URL("../../bin/df3", import.meta.url).pathname,
+    new URL("../../bin/dfc", import.meta.url).pathname,
     args,
     { env: { HOME: home, PATH: "/usr/bin:/bin", ...extra }, stdio: "ignore" },
   );
@@ -42,8 +42,8 @@ try {
       join(home, "live.db"),
     ],
     {
-      DF3_MACHINE_KEYS: JSON.stringify({ lab: machine }),
-      DF3_OWNER_KEY: owner,
+      DF_MACHINE_KEYS: JSON.stringify({ lab: machine }),
+      DF_OWNER_KEY: owner,
       TELEGRAM_BOT_TOKEN: token,
       TELEGRAM_OWNER_USER_ID: "1",
     },
@@ -64,7 +64,7 @@ try {
       "--endpoint",
       base + "/api/sample",
     ],
-    { DF3_MACHINE_KEY: machine, GOMAXPROCS: "1" },
+    { DF_MACHINE_KEY: machine, GOMAXPROCS: "1" },
   );
   const auth = { Authorization: `Bearer ${owner}` },
     state = await (await fetch(base + "/api/state")).json();

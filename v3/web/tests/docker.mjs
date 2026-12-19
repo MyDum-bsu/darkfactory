@@ -1,6 +1,7 @@
 // Local-only sandbox smoke. No provider, HC daemon or remote is contacted.
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   writeFileSync,
   readFileSync,
@@ -11,12 +12,34 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
-const dir = mkdtempSync(join(tmpdir(), "df3-container-")),
+const primaryImage = process.env.DF_TEST_IMAGE?.trim();
+const legacyImage = process.env.DF3_TEST_IMAGE?.trim();
+assert(
+  !(primaryImage && legacyImage && primaryImage !== legacyImage),
+  "conflicting DF_TEST_IMAGE and DF3_TEST_IMAGE",
+);
+const Image = primaryImage || legacyImage || "";
+assert.match(Image, /^sha256:[a-f0-9]{64}$/);
+const primaryTools = process.env.DF_TEST_TOOLS?.trim();
+const legacyTools = process.env.DF3_TEST_TOOLS?.trim();
+assert(
+  !(primaryTools && legacyTools && primaryTools !== legacyTools),
+  "conflicting DF_TEST_TOOLS and DF3_TEST_TOOLS",
+);
+const defaultTools =
+  process.env.HOME &&
+  [
+    join(process.env.HOME, ".local/state/df-live/tools"),
+    join(process.env.HOME, ".local/state/df3-live/tools"),
+  ].find(
+    (p) =>
+      existsSync(join(p, "node/bin/node")) || existsSync(join(p, "bin/node")),
+  );
+const Tools = primaryTools || legacyTools || defaultTools || "";
+const dir = mkdtempSync(join(tmpdir(), "df-container-")),
   Tree = join(dir, "repo"),
   Runner = join(dir, "driver"),
-  bin = new URL("../../bin/df3", import.meta.url).pathname,
-  Image = process.env.DF3_TEST_IMAGE;
-assert.match(Image, /^sha256:[a-f0-9]{64}$/);
+  bin = new URL("../../bin/dfc", import.meta.url).pathname;
 try {
   mkdirSync(Tree);
   const git = (...args) =>
@@ -55,6 +78,7 @@ const fs=require('node:fs'),j=JSON.parse(fs.readFileSync(0));try{fs.writeFileSyn
         Runner,
         Scope: ["new"],
         Image,
+        ...(Tools ? { Tools } : {}),
         Nonce,
         Wall: 30e9,
         Idle: 25e9,

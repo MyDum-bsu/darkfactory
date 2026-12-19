@@ -6,7 +6,14 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import assert from "node:assert/strict";
-const home = await mkdtemp(join(tmpdir(), "df3-meter-")),
+const primarySoak = process.env.DF_SOAK?.trim();
+const legacySoak = process.env.DF3_SOAK?.trim();
+assert(
+  !(primarySoak && legacySoak && primarySoak !== legacySoak),
+  "conflicting DF_SOAK and DF3_SOAK",
+);
+const soak = (primarySoak || legacySoak) === "1";
+const home = await mkdtemp(join(tmpdir(), "df-meter-")),
   secret = randomBytes(32).toString("hex"),
   samples = [];
 const server = createServer(async (req, res) => {
@@ -36,7 +43,7 @@ const child = spawn(process.execPath, ["-e", "setInterval(()=>{},5000)"], {
 });
 await writeFile(join(second, "second.pid"), String(child.pid));
 const a = spawn(
-  new URL("../../bin/df3", import.meta.url).pathname,
+  new URL("../../bin/dfc", import.meta.url).pathname,
   [
     "agent",
     "--write",
@@ -52,14 +59,14 @@ const a = spawn(
   {
     env: {
       HOME: home,
-      DF3_MACHINE_KEY: secret,
+      DF_MACHINE_KEY: secret,
       PATH: "/usr/bin:/bin",
       GOMAXPROCS: "1",
     },
   },
 );
 try {
-  for (let i = 0; i < (process.env.DF3_SOAK === "1" ? 40 : 3); i++) {
+  for (let i = 0; i < (soak ? 40 : 3); i++) {
     await once(server, "sample", { signal: AbortSignal.timeout(20000) });
     samples.push(
       Number(
