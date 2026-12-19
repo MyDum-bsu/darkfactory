@@ -1,14 +1,30 @@
 {
-  "plan_id": "w2r-p1-15-events-lock-v1",
+  "plan_id": "w2r-p1-15-events-lock-v2",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Eliminate pre-existing Book.EventsSince global b.mu.Lock() starvation and 11s full double-JSON scan on 106k-row book.db while preserving 100% genesis SHA-256 chain verification from seq=1, propagate r.Context() in /api/factory-events, and warm live.View(0) on dfc serve startup so W2-R Phase 1 passes strict D15 <= 10.0s live cutover.",
+  "outcome": "Enforce D-143 AGY Gemini 7d shield in fleet-prod.json (W2R-P1-15a) and eliminate pre-existing Book.EventsSince global b.mu.Lock() starvation and 11s double-JSON scan via per-connect identity-verified RO WAL pool with bounded retirement, exact single-key typed telemetry fast-path preserving 100% genesis SHA-256 verification and replay equivalence, r.Context() propagation in /api/factory-events, and dfc serve live.View(0) warmup (W2R-P1-15b) so W2-R Phase 1 passes strict D15 <= 10.0s live cutover.",
   "spec_path": "docs/specs/w2r-p1-15-events-lock-spec.md",
   "tickets": [
     {
-      "id_ref": "W2R-P1-15",
-      "title": "W2R-P1-15: Lock-free RO EventsSinceContext, telemetry fast-path with full genesis SHA-256 check, and serve View(0) warmup",
-      "dod": "Per docs/specs/w2r-p1-15-events-lock-spec.md (W2R-P1-15): (1) In v3/internal/book/book.go and events.go, add EventsSinceContext and InspectCursorContext (keeping EventsSince/InspectCursor wrappers) backed by a lazily-opened, identity-verified read-only SQLite WAL pool (b.roDB guarded by separate b.roMu, closed in Book.Close, zero extra FDs in Open/OpenExisting, safe fallback to b.mu+b.db when b.path is empty) so /api/factory-events never blocks b.mu (View/Change); (2) In events.go, preserve 100% full genesis-to-head SHA-256 chain verification (seq, ts, prev, digest) on every row, check ctx.Err() promptly, and add sound needsFullEventDecode byte-marker fast path (skipping decodePatch/applyPatch on non-event telemetry rows while validating json.Valid + JSON object shape and falling back on Tasks/Questions/SpecReviews/Decisions/decision_revoke:/decision_expire:/null/\\u); (3) In v3/internal/api/server.go, pass r.Context() into serveFactoryEvents -> db.EventsSinceContext and return cleanly on context cancellation/deadline without spurious 503; (4) In v3/cmd/df3/main.go, warm live.View(0) before srv.ListenAndServe() without failing startup on corrupt Book; (5) Add unit, tamper, lock-free concurrency, context-cancellation, FD/Close lifecycle, scale, HTTP, and serve warmup tests in events_test.go, server_test.go, and serve_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/api/... ./cmd/df3/... passes with 0 hygiene hits.",
+      "id_ref": "W2R-P1-15a",
+      "title": "W2R-P1-15a: Enforce D-143 AGY Gemini 7d shield in fleet-prod.json role_providers and routing tests",
+      "dod": "Per docs/specs/w2r-p1-15-events-lock-spec.md (W2R-P1-15a, closing W2R-P1-15-R1-07): (1) In v3/ops/cutover/fleet-prod.json, keep the 3 operational seats (agy/claude-opus-5.5, agy/gemini-4-neon, codex/gpt-6.3-astra) and remove agy/gemini-4-neon from worker, critic, spec_review, and arbiter (worker=[codex], critic=[agy/claude-opus-5.5], spec_review=[agy/claude-opus-5.5, codex], arbiter=[agy/claude-opus-5.5, codex], teamlead=[agy/gemini-4-neon]), preserving the darkfactory v3/dfc l1_cmd selector; (2) Update v3/cmd/df3/portfolio_test.go, v3/internal/engine/quota_test.go (TestProductionFleetD19Routing), and v3/cmd/df3/cutover_test.go (if needed) to verify the shielded role_providers and prove that even with 100% Neon quota, worker/critic/spec_critic/spec_review/arbiter never select agy/gemini-4-neon while codex <-> agy/claude-opus-5.5 handles feature tasks and security_audit=true fails closed with errQuota; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/engine/... ./internal/specreview/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/cmd/df3/portfolio_test.go",
+        "v3/cmd/df3/cutover_test.go",
+        "v3/internal/engine/quota_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2R-P1-15b",
+      "title": "W2R-P1-15b: Per-connect identity-verified RO EventsSinceContext, exact single-key telemetry fast-path, and serve View(0) warmup",
+      "dod": "Per docs/specs/w2r-p1-15-events-lock-spec.md (W2R-P1-15b, closing W2R-P1-15-R1-01..R1-06): (1) In v3/internal/book/book.go and events.go, add EventsSinceContext and InspectCursorContext (keeping EventsSince/InspectCursor wrappers) backed by a lazily-opened read-only SQLite WAL pool (b.roDB guarded by separate b.roMu, zero extra FDs in Open/OpenExisting, safe fallback to b.mu+b.db when b.path is empty, closed in Book.Close) using a dedicated roVerifiedConnector that verifies RO-specific mode (O_RDONLY, regular 0600, nlink==1, matching b.fileID, pinned dir/file FD across Connect) on EVERY physical SQLite connection without weakening RW O_RDWR checks, using bounded acquireBookOpenSlot/releaseBookOpenSlot and retireBookCloserWithSlot/retireUnknownBookCloserWithSlot on every failure; (2) In events.go, preserve 100% full genesis-to-head SHA-256 verification (seq, ts, prev, digest) on every row, honor ctx.Err() promptly, and implement exact single-key typed telemetry fast-path tryFastValidatePureTelemetry for canonical exact-case Samples/Queues/Leases/Signals (single typed map decode rejecting null, wrong containers like {\"Samples\":[]}, malformed nested values, and trailing garbage; checking EVERY Signal via isReservedDecisionSignal covering decision_revoked/decision_consumed by key prefix, sig.ID prefix, and Kind; falling back to full decodePatch+applyPatch for Projects, reserved signals, multi-key patches, mixed-case/escaped keys, and all non-telemetry rows so Projects/Decisions/reserved Signals/SpecReviews/Tasks state stays 100% decoder-equivalent); (3) In v3/internal/api/server.go, pass r.Context() into serveFactoryEvents -> db.EventsSinceContext and return cleanly on context cancellation/deadline without spurious 503; (4) In v3/cmd/df3/main.go, warm live.View(0) before srv.ListenAndServe() without failing startup on corrupt Book; (5) Add all required unit, golden 7-kind, reserved-signal, mixed-case/escaped-key differential, hash-valid wrong-container/nested-type, telemetry tamper, multi-conn RO identity/path-replacement/reconnect, bounded retirement/POSIX-lock-survival, lock-free concurrency, context-cancellation, FD/Close lifecycle, 10k-row scale, HTTP, and serve warmup tests in events_test.go, server_test.go, and serve_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/api/... ./cmd/df3/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/book/book.go",
         "v3/internal/book/events.go",
@@ -17,6 +33,9 @@
         "v3/internal/api/server_test.go",
         "v3/cmd/df3/main.go",
         "v3/cmd/df3/serve_test.go"
+      ],
+      "deps": [
+        "W2R-P1-15a"
       ],
       "priority": 1,
       "stack": "go",
