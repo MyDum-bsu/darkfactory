@@ -870,131 +870,354 @@ test('Herdr app deploy plan carries df-menu instant-quote files and exact key/la
   }
 });
 
-test('deploy-herdr.mjs expands __DF_DF3_WEB_URL__ from vars, env, CLI flag, or empty default and rejects http://', async t => {
+test('deploy-herdr.mjs expands web URL from vars, env precedence/fallback, or CLI flags and fails closed on conflicts/http://', async t => {
   const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
-  const sandbox = await mkdtemp(join(tmpdir(), 'herdr-df3-web-url-'));
+  const sandbox = await mkdtemp(join(tmpdir(), 'herdr-df-web-url-'));
   t.after(() => rm(sandbox, { recursive: true, force: true }));
   const baseVars = Object.fromEntries([
     'ATLAS_URL', 'BRAIN_TS_IP', 'CONTROL_ROOM_URL', 'HUB_HOME', 'HUB_HTTPS_URL', 'HUB_TS_IP',
     'SNAPSHOT_URL', 'WORKER_HOME', 'WORKER_TS_IP',
   ].map(key => [key, `unit-${key.toLowerCase()}`]));
   const df3ModelFrom = plan => plan.files.find(file => file.name === 'mods/factory-map/df3-model.js').content.toString('utf8');
+  const dfStatusFrom = plan => plan.files.find(file => file.name === 'mods/df-status/main.js').content.toString('utf8');
 
-  // 1. Default (no var, no env): expands cleanly to empty string so runtime DF3_PUBLIC_ORIGIN fallback activates.
-  const defaultPlan = await planAppDeploy({
+  const planWith = (name, { vars = baseVars, env = {} } = {}) => planAppDeploy({
     repoRoot,
-    targetDir: join(sandbox, 't-default'),
+    targetDir: join(sandbox, name),
     sha: '0'.repeat(40),
-    vars: baseVars,
-    env: {},
+    vars,
+    env,
     skipGitVerify: true,
   });
+
+  // 1. Default (no var, no env): expands cleanly to empty string so runtime DF_PUBLIC_ORIGIN fallback activates.
+  const defaultPlan = await planWith('t-default');
   const defaultModel = df3ModelFrom(defaultPlan);
   assert.match(defaultModel, /export const DF3_WEB_URL = "";/);
   assert.equal(defaultModel.includes('__DF_DF3_WEB_URL__'), false);
+  assert.match(dfStatusFrom(defaultPlan), /webUrl: ""/);
 
-  // 2. Explicit vars DF3_WEB_URL & __DF_DF3_WEB_URL__: expands cleanly to HTTPS URL (trailing slash stripped).
-  for (const key of ['DF3_WEB_URL', '__DF_DF3_WEB_URL__']) {
-    const plan = await planAppDeploy({
-      repoRoot,
-      targetDir: join(sandbox, `t-${key}`),
-      sha: '0'.repeat(40),
+  // 2. Explicit vars: canonical DF_WEB_URL / __DF_DF_WEB_URL__ and compat DF3_WEB_URL / __DF_DF3_WEB_URL__.
+  for (const key of ['DF_WEB_URL', '__DF_DF_WEB_URL__', 'DF3_WEB_URL', '__DF_DF3_WEB_URL__']) {
+    const plan = await planWith(`t-var-${key}`, {
       vars: { ...baseVars, [key]: 'https://worker.example.test:7313/' },
-      env: {},
-      skipGitVerify: true,
     });
     const model = df3ModelFrom(plan);
     assert.match(model, /export const DF3_WEB_URL = "https:\/\/worker\.example\.test:7313";/);
+    assert.match(dfStatusFrom(plan), /webUrl: "https:\/\/worker\.example\.test:7313"/);
     assert.equal(model.includes('__DF_'), false);
   }
 
-  // 3. Env fallback: DF3_WEB_URL takes precedence over DF3_PUBLIC_ORIGIN.
-  const envWebPlan = await planAppDeploy({
-    repoRoot,
-    targetDir: join(sandbox, 't-env-web'),
-    sha: '0'.repeat(40),
-    vars: baseVars,
-    env: { DF3_WEB_URL: 'https://env-web.example.test:7313', DF3_PUBLIC_ORIGIN: 'https://env-pub.example.test:7313' },
-    skipGitVerify: true,
+  // Equal canonical + legacy vars succeed; divergent vars fail closed.
+  const matchingVarsPlan = await planWith('t-var-match', {
+    vars: {
+      ...baseVars,
+      DF_WEB_URL: 'https://same-var.example.test:7313/',
+      DF3_WEB_URL: 'https://same-var.example.test:7313',
+    },
   });
-  assert.match(df3ModelFrom(envWebPlan), /export const DF3_WEB_URL = "https:\/\/env-web\.example\.test:7313";/);
+  assert.match(df3ModelFrom(matchingVarsPlan), /export const DF3_WEB_URL = "https:\/\/same-var\.example\.test:7313";/);
 
-  const envPubPlan = await planAppDeploy({
-    repoRoot,
-    targetDir: join(sandbox, 't-env-pub'),
-    sha: '0'.repeat(40),
-    vars: baseVars,
-    env: { DF3_PUBLIC_ORIGIN: 'https://env-pub.example.test:7313' },
-    skipGitVerify: true,
-  });
-  assert.match(df3ModelFrom(envPubPlan), /export const DF3_WEB_URL = "https:\/\/env-pub\.example\.test:7313";/);
-
-  // 4. Cleartext http:// is rejected in vars and env.
   await assert.rejects(
-    planAppDeploy({
-      repoRoot,
-      targetDir: join(sandbox, 't-bad-var'),
-      sha: '0'.repeat(40),
-      vars: { ...baseVars, DF3_WEB_URL: 'http://insecure.example.test:7313' },
-      env: {},
-      skipGitVerify: true,
+    planWith('t-var-conflict', {
+      vars: {
+        ...baseVars,
+        DF_WEB_URL: 'https://var-a.example.test:7313',
+        DF3_WEB_URL: 'https://var-b.example.test:7313',
+      },
     }),
-    /df3_web_url_invalid/,
-  );
-  await assert.rejects(
-    planAppDeploy({
-      repoRoot,
-      targetDir: join(sandbox, 't-bad-env'),
-      sha: '0'.repeat(40),
-      vars: baseVars,
-      env: { DF3_WEB_URL: 'http://insecure.example.test:7313' },
-      skipGitVerify: true,
-    }),
-    /df3_web_url_invalid/,
+    /df_web_url_conflict/,
   );
 
-  // 5. CLI --df3-web-url expands __DF_DF3_WEB_URL__ on --apply and rejects http://.
+  // 3. Canonical env precedence: DF_WEB_URL > DF_PUBLIC_ORIGIN, with 1-release compat fallback to DF3_WEB_URL / DF3_PUBLIC_ORIGIN.
+  const canonWebPlan = await planWith('t-env-canon-web', {
+    env: {
+      DF_WEB_URL: 'https://canon-web.example.test:7313/',
+      DF_PUBLIC_ORIGIN: 'https://canon-pub.example.test:7313',
+    },
+  });
+  assert.match(df3ModelFrom(canonWebPlan), /export const DF3_WEB_URL = "https:\/\/canon-web\.example\.test:7313";/);
+
+  const canonPubPlan = await planWith('t-env-canon-pub', {
+    env: { DF_PUBLIC_ORIGIN: 'https://canon-pub.example.test:7313/' },
+  });
+  assert.match(df3ModelFrom(canonPubPlan), /export const DF3_WEB_URL = "https:\/\/canon-pub\.example\.test:7313";/);
+
+  const legacyWebPlan = await planWith('t-env-legacy-web', {
+    env: {
+      DF3_WEB_URL: 'https://legacy-web.example.test:7313',
+      DF3_PUBLIC_ORIGIN: 'https://legacy-pub.example.test:7313',
+    },
+  });
+  assert.match(df3ModelFrom(legacyWebPlan), /export const DF3_WEB_URL = "https:\/\/legacy-web\.example\.test:7313";/);
+
+  const legacyWebOverCanonPubPlan = await planWith('t-env-legacy-web-over-canon-pub', {
+    env: {
+      DF3_WEB_URL: 'https://legacy-web.example.test:7313',
+      DF_PUBLIC_ORIGIN: 'https://canon-pub.example.test:7313',
+    },
+  });
+  assert.match(df3ModelFrom(legacyWebOverCanonPubPlan), /export const DF3_WEB_URL = "https:\/\/legacy-web\.example\.test:7313";/);
+
+  const legacyPubPlan = await planWith('t-env-legacy-pub', {
+    env: { DF3_PUBLIC_ORIGIN: 'https://legacy-pub.example.test:7313' },
+  });
+  assert.match(df3ModelFrom(legacyPubPlan), /export const DF3_WEB_URL = "https:\/\/legacy-pub\.example\.test:7313";/);
+
+  // Whitespace-only canonical env falls back to compat env.
+  const whitespaceFallbackPlan = await planWith('t-env-ws-fallback', {
+    env: { DF_WEB_URL: '   ', DF3_WEB_URL: 'https://legacy-fallback.example.test:7313' },
+  });
+  assert.match(df3ModelFrom(whitespaceFallbackPlan), /export const DF3_WEB_URL = "https:\/\/legacy-fallback\.example\.test:7313";/);
+
+  // Equal canonical + legacy env pairs succeed (including trailing-slash equivalence).
+  const equalEnvWebPlan = await planWith('t-env-equal-web', {
+    env: {
+      DF_WEB_URL: 'https://equal-web.example.test:7313/',
+      DF3_WEB_URL: 'https://equal-web.example.test:7313',
+    },
+  });
+  assert.match(df3ModelFrom(equalEnvWebPlan), /export const DF3_WEB_URL = "https:\/\/equal-web\.example\.test:7313";/);
+
+  const equalEnvPubPlan = await planWith('t-env-equal-pub', {
+    env: {
+      DF_PUBLIC_ORIGIN: 'https://equal-pub.example.test:7313',
+      DF3_PUBLIC_ORIGIN: 'https://equal-pub.example.test:7313/',
+    },
+  });
+  assert.match(df3ModelFrom(equalEnvPubPlan), /export const DF3_WEB_URL = "https:\/\/equal-pub\.example\.test:7313";/);
+
+  // 4. Divergent canonical/legacy env pairs fail closed.
+  await assert.rejects(
+    planWith('t-env-conflict-web', {
+      env: {
+        DF_WEB_URL: 'https://canon-web.example.test:7313',
+        DF3_WEB_URL: 'https://legacy-web.example.test:7313',
+      },
+    }),
+    /env_conflict:DF_WEB_URL:DF3_WEB_URL/,
+  );
+  await assert.rejects(
+    planWith('t-env-conflict-pub', {
+      env: {
+        DF_PUBLIC_ORIGIN: 'https://canon-pub.example.test:7313',
+        DF3_PUBLIC_ORIGIN: 'https://legacy-pub.example.test:7313',
+      },
+    }),
+    /env_conflict:DF_PUBLIC_ORIGIN:DF3_PUBLIC_ORIGIN/,
+  );
+  await assert.rejects(
+    planWith('t-env-conflict-pub-with-web', {
+      env: {
+        DF_WEB_URL: 'https://canon-web.example.test:7313',
+        DF_PUBLIC_ORIGIN: 'https://canon-pub.example.test:7313',
+        DF3_PUBLIC_ORIGIN: 'https://legacy-pub.example.test:7313',
+      },
+    }),
+    /env_conflict:DF_PUBLIC_ORIGIN:DF3_PUBLIC_ORIGIN/,
+  );
+
+  // 5. Strict HTTPS-only validation across vars and all four env variables.
+  for (const key of ['DF_WEB_URL', 'DF3_WEB_URL']) {
+    await assert.rejects(
+      planWith(`t-bad-var-${key}`, {
+        vars: { ...baseVars, [key]: 'http://insecure.example.test:7313' },
+      }),
+      /df_web_url_invalid/,
+    );
+  }
+  const withCreds = new URL('https://worker.example.test:7313');
+  withCreds.username = 'u';
+  withCreds.password = 'p';
+  for (const [envKey, badUrl] of [
+    ['DF_WEB_URL', 'http://insecure.example.test:7313'],
+    ['DF3_WEB_URL', 'http://insecure.example.test:7313'],
+    ['DF_PUBLIC_ORIGIN', 'http://insecure.example.test:7313'],
+    ['DF3_PUBLIC_ORIGIN', 'http://insecure.example.test:7313'],
+    ['DF_WEB_URL', withCreds.href],
+    ['DF_WEB_URL', 'https://worker.example.test:7313/__DF_INJECT__'],
+  ]) {
+    await assert.rejects(
+      planWith(`t-bad-env-${envKey}`, { env: { [envKey]: badUrl } }),
+      /df_web_url_invalid/,
+    );
+  }
+  await assert.rejects(
+    planWith('t-bad-env-mixed', {
+      env: {
+        DF_WEB_URL: 'https://valid.example.test:7313',
+        DF3_WEB_URL: 'http://insecure.example.test:7313',
+      },
+    }),
+    /df_web_url_invalid/,
+  );
+
+  // 6. CLI --df-web-url (canonical) and --df3-web-url (compat), conflict rejection, env wiring, and usage errors.
   const varsFile = join(sandbox, 'vars.json');
-  await writeFile(varsFile, JSON.stringify(baseVars));
-  const cliTarget = join(sandbox, 't-cli');
-  let cliOut = '';
-  let cliErr = '';
-  const code = await deployMain([
+  await writeFile(varsFile, JSON.stringify({ ...baseVars, DF3_WEB_URL: 'https://stale-vars.example.test:7313' }));
+  const runCli = async (extraArgs, env = {}) => {
+    let stdout = '';
+    let stderr = '';
+    const code = await deployMain(extraArgs, {
+      out: { write(chunk) { stdout += chunk; } },
+      err: { write(chunk) { stderr += chunk; } },
+      env,
+    });
+    return { code, stdout, stderr };
+  };
+  const baseCliArgs = (target) => [
     '--repo-root', repoRoot,
-    '--target-dir', cliTarget,
+    '--target-dir', target,
     '--sha', '0'.repeat(40),
     '--app-dir', 'ops/herdr/app',
     '--vars-file', varsFile,
-    '--df3-web-url', 'https://cli.example.test:7313',
+    '--skip-git-verify',
+  ];
+
+  // Canonical --df-web-url overrides vars-file and expands both df3-model.js and df-status/main.js.
+  const canonCliTarget = join(sandbox, 't-cli-canon');
+  const canonCli = await runCli([...baseCliArgs(canonCliTarget), '--df-web-url', 'https://cli-canon.example.test:7313/', '--apply']);
+  assert.equal(canonCli.code, 0, canonCli.stderr);
+  assert.match(canonCli.stdout, /wrote \.herdr-app-deploy\.json/);
+  const canonDeployedModel = await readFile(join(canonCliTarget, 'mods/factory-map/df3-model.js'), 'utf8');
+  assert.match(canonDeployedModel, /export const DF3_WEB_URL = "https:\/\/cli-canon\.example\.test:7313";/);
+  assert.equal(canonDeployedModel.includes('__DF_DF3_WEB_URL__'), false);
+  const canonDeployedStatus = await readFile(join(canonCliTarget, 'mods/df-status/main.js'), 'utf8');
+  assert.match(canonDeployedStatus, /webUrl: "https:\/\/cli-canon\.example\.test:7313"/);
+
+  // Compat --df3-web-url still works on --apply.
+  const legacyCliTarget = join(sandbox, 't-cli-legacy');
+  const legacyCli = await runCli([...baseCliArgs(legacyCliTarget), '--df3-web-url', 'https://cli-legacy.example.test:7313', '--apply']);
+  assert.equal(legacyCli.code, 0, legacyCli.stderr);
+  assert.match(
+    await readFile(join(legacyCliTarget, 'mods/factory-map/df3-model.js'), 'utf8'),
+    /export const DF3_WEB_URL = "https:\/\/cli-legacy\.example\.test:7313";/,
+  );
+
+  // Matching --df-web-url and --df3-web-url (trailing-slash equivalent) succeed.
+  const sameCliTarget = join(sandbox, 't-cli-same');
+  const sameCli = await runCli([
+    ...baseCliArgs(sameCliTarget),
+    '--df-web-url', 'https://cli-same.example.test:7313/',
+    '--df3-web-url', 'https://cli-same.example.test:7313',
+    '--apply',
+  ]);
+  assert.equal(sameCli.code, 0, sameCli.stderr);
+  assert.match(
+    await readFile(join(sameCliTarget, 'mods/factory-map/df3-model.js'), 'utf8'),
+    /export const DF3_WEB_URL = "https:\/\/cli-same\.example\.test:7313";/,
+  );
+
+  // Conflicting --df-web-url and --df3-web-url fail closed and write nothing.
+  const conflictCliTarget = join(sandbox, 't-cli-conflict');
+  const conflictCli = await runCli([
+    ...baseCliArgs(conflictCliTarget),
+    '--df-web-url', 'https://cli-a.example.test:7313',
+    '--df3-web-url', 'https://cli-b.example.test:7313',
+    '--apply',
+  ]);
+  assert.equal(conflictCli.code, 1);
+  assert.match(conflictCli.stderr, /df_web_url_conflict/);
+  await assert.rejects(stat(conflictCliTarget), { code: 'ENOENT' });
+
+  // Non-HTTPS rejected on both --df-web-url and --df3-web-url (including mixed valid + invalid).
+  for (const extra of [
+    ['--df-web-url', 'http://insecure.example.test:7313'],
+    ['--df3-web-url', 'http://insecure.example.test:7313'],
+    ['--df-web-url', 'https://valid.example.test:7313', '--df3-web-url', 'http://insecure.example.test:7313'],
+  ]) {
+    const badTarget = join(sandbox, `t-cli-bad-${extra.join('-').replace(/[^a-z0-9]/gi, '_')}`);
+    const bad = await runCli([...baseCliArgs(badTarget), ...extra, '--apply']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /df_web_url_invalid/);
+    await assert.rejects(stat(badTarget), { code: 'ENOENT' });
+  }
+
+  // CLI env precedence & conflict rejection when vars-file omits web URL.
+  const baseVarsFile = join(sandbox, 'base-vars.json');
+  await writeFile(baseVarsFile, JSON.stringify(baseVars));
+  const envCliTarget = join(sandbox, 't-cli-env');
+  const envCli = await runCli([
+    '--repo-root', repoRoot,
+    '--target-dir', envCliTarget,
+    '--sha', '0'.repeat(40),
+    '--app-dir', 'ops/herdr/app',
+    '--vars-file', baseVarsFile,
     '--skip-git-verify',
     '--apply',
-  ], {
-    out: { write(chunk) { cliOut += chunk; } },
-    err: { write(chunk) { cliErr += chunk; } },
-    env: {},
-  });
-  assert.equal(code, 0, cliErr);
-  assert.match(cliOut, /wrote \.herdr-app-deploy\.json/);
-  const deployedModel = await readFile(join(cliTarget, 'mods/factory-map/df3-model.js'), 'utf8');
-  assert.match(deployedModel, /export const DF3_WEB_URL = "https:\/\/cli\.example\.test:7313";/);
-  assert.equal(deployedModel.includes('__DF_DF3_WEB_URL__'), false);
+  ], { DF_WEB_URL: 'https://cli-env.example.test:7313', DF_PUBLIC_ORIGIN: 'https://cli-env-pub.example.test:7313' });
+  assert.equal(envCli.code, 0, envCli.stderr);
+  assert.match(
+    await readFile(join(envCliTarget, 'mods/factory-map/df3-model.js'), 'utf8'),
+    /export const DF3_WEB_URL = "https:\/\/cli-env\.example\.test:7313";/,
+  );
 
-  let badErr = '';
-  const badCode = await deployMain([
+  const envConflictTarget = join(sandbox, 't-cli-env-conflict');
+  const envConflictCli = await runCli([
     '--repo-root', repoRoot,
-    '--target-dir', join(sandbox, 't-cli-bad'),
+    '--target-dir', envConflictTarget,
     '--sha', '0'.repeat(40),
     '--app-dir', 'ops/herdr/app',
-    '--vars-file', varsFile,
-    '--df3-web-url', 'http://insecure.example.test:7313',
+    '--vars-file', baseVarsFile,
     '--skip-git-verify',
-  ], {
-    out: { write() {} },
-    err: { write(chunk) { badErr += chunk; } },
-    env: {},
+    '--apply',
+  ], { DF_WEB_URL: 'https://a.example.test:7313', DF3_WEB_URL: 'https://b.example.test:7313' });
+  assert.equal(envConflictCli.code, 1);
+  assert.match(envConflictCli.stderr, /env_conflict:DF_WEB_URL:DF3_WEB_URL/);
+  await assert.rejects(stat(envConflictTarget), { code: 'ENOENT' });
+
+  // Usage checks: empty/whitespace values and missing --app-dir return exit code 2.
+  for (const [flag, val] of [
+    ['--df-web-url', ''],
+    ['--df-web-url', '   '],
+    ['--df3-web-url', ''],
+    ['--df3-web-url', '   '],
+  ]) {
+    const empty = await runCli([...baseCliArgs(join(sandbox, 't-empty')), flag, val]);
+    assert.equal(empty.code, 2);
+    assert.match(empty.stderr, new RegExp(`${flag} must not be empty`));
+  }
+  for (const flag of ['--df-web-url', '--df3-web-url']) {
+    const noApp = await runCli([
+      '--repo-root', repoRoot,
+      '--target-dir', join(sandbox, 't-no-app'),
+      '--sha', '0'.repeat(40),
+      '--files', 'ops/herdr/deploy-herdr.mjs',
+      flag, 'https://cli.example.test:7313',
+      '--skip-git-verify',
+    ]);
+    assert.equal(noApp.code, 2);
+    assert.match(noApp.stderr, new RegExp(`${flag} requires --app-dir`));
+  }
+
+  // Help documents canonical --df-web-url, compat --df3-web-url, and canonical env defaults.
+  const help = await runCli(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--df-web-url/);
+  assert.match(help.stdout, /--df3-web-url/);
+  assert.match(help.stdout, /DF_WEB_URL/);
+  assert.match(help.stdout, /DF_PUBLIC_ORIGIN/);
+
+  // Dual-placeholder fixture: both canonical __DF_DF_WEB_URL__ and compat __DF_DF3_WEB_URL__ expand identically.
+  const miniRepo = join(sandbox, 'mini-repo');
+  await mkdir(join(miniRepo, 'app'), { recursive: true });
+  await writeFile(
+    join(miniRepo, 'app/urls.json'),
+    JSON.stringify({ canonical: '__DF_DF_WEB_URL__', compat: '__DF_DF3_WEB_URL__' }),
+  );
+  const miniPlan = await planAppDeploy({
+    repoRoot: miniRepo,
+    appSubdir: 'app',
+    targetDir: join(sandbox, 't-mini'),
+    sha: '0'.repeat(40),
+    vars: {},
+    env: { DF_WEB_URL: 'https://dual.example.test:7313/' },
+    skipGitVerify: true,
   });
-  assert.equal(badCode, 1);
-  assert.match(badErr, /df3_web_url_invalid/);
+  assert.deepEqual(
+    JSON.parse(miniPlan.files[0].content.toString('utf8')),
+    { canonical: 'https://dual.example.test:7313', compat: 'https://dual.example.test:7313' },
+  );
 });
 
 // --- planDeploy / applyDeploy ------------------------------------------------

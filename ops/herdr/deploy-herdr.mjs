@@ -192,33 +192,58 @@ export async function planDeploy({ repoRoot, targetDir, sha, files, skipGitVerif
   };
 }
 
-function validateDf3WebUrl(raw) {
-  if (typeof raw !== 'string') throw new TypeError('df3_web_url_invalid');
+function validateDfWebUrl(raw) {
+  if (typeof raw !== 'string') throw new TypeError('df_web_url_invalid');
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (!/^https:\/\/[^/\s]+/i.test(trimmed) || /["'\\\s\u0000-\u001f\u007f]/.test(trimmed) || trimmed.includes('__DF')) {
-    throw new Error('df3_web_url_invalid');
+    throw new Error('df_web_url_invalid');
   }
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('df3_web_url_invalid');
+    throw new Error('df_web_url_invalid');
   }
   if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
-    throw new Error('df3_web_url_invalid');
+    throw new Error('df_web_url_invalid');
   }
   return trimmed.replace(/\/+$/, '');
 }
 
-function resolveDefaultDf3WebUrl(env) {
+function readEnvString(env, name) {
+  const raw = Object.hasOwn(env, name) ? env[name] : undefined;
+  if (raw === undefined) return '';
+  if (typeof raw !== 'string') throw new TypeError('df_web_url_invalid');
+  return raw;
+}
+
+function resolveEnvCompatUrl(env, primaryName, legacyName) {
+  const primary = validateDfWebUrl(readEnvString(env, primaryName));
+  const legacy = validateDfWebUrl(readEnvString(env, legacyName));
+  if (primary && legacy && primary !== legacy) {
+    throw new Error(`env_conflict:${primaryName}:${legacyName}`);
+  }
+  return primary || legacy;
+}
+
+function resolveDefaultDfWebUrl(env) {
   if (!env || typeof env !== 'object') return '';
-  const candidate = typeof env.DF3_WEB_URL === 'string' && env.DF3_WEB_URL.trim()
-    ? env.DF3_WEB_URL
-    : typeof env.DF3_PUBLIC_ORIGIN === 'string' && env.DF3_PUBLIC_ORIGIN.trim()
-      ? env.DF3_PUBLIC_ORIGIN
-      : '';
-  return validateDf3WebUrl(candidate);
+  const webUrl = resolveEnvCompatUrl(env, 'DF_WEB_URL', 'DF3_WEB_URL');
+  const publicOrigin = resolveEnvCompatUrl(env, 'DF_PUBLIC_ORIGIN', 'DF3_PUBLIC_ORIGIN');
+  return webUrl || publicOrigin;
+}
+
+function resolveCliWebUrl(values) {
+  const hasPrimary = values['df-web-url'] !== undefined;
+  const hasLegacy = values['df3-web-url'] !== undefined;
+  if (!hasPrimary && !hasLegacy) return undefined;
+  const primary = hasPrimary ? validateDfWebUrl(values['df-web-url']) : '';
+  const legacy = hasLegacy ? validateDfWebUrl(values['df3-web-url']) : '';
+  if (hasPrimary && hasLegacy && primary !== legacy) {
+    throw new Error('df_web_url_conflict');
+  }
+  return hasPrimary ? primary : legacy;
 }
 
 function normalizeAppVars(vars, env = process.env) {
@@ -230,11 +255,25 @@ function normalizeAppVars(vars, env = process.env) {
     const key = full !== null ? full[1] : /^[A-Z0-9_]+$/.test(inputKey) ? inputKey : null;
     if (key === null) throw new TypeError('vars_invalid');
     if (replacements.has(key)) throw new Error(`ambiguous_placeholder:${key}`);
-    replacements.set(key, key === 'DF3_WEB_URL' ? validateDf3WebUrl(value) : value);
+    replacements.set(key, key === 'DF_WEB_URL' || key === 'DF3_WEB_URL' ? validateDfWebUrl(value) : value);
   }
-  if (!replacements.has('DF3_WEB_URL')) {
-    replacements.set('DF3_WEB_URL', resolveDefaultDf3WebUrl(env));
+  const hasPrimary = replacements.has('DF_WEB_URL');
+  const hasLegacy = replacements.has('DF3_WEB_URL');
+  let webUrl;
+  if (hasPrimary && hasLegacy) {
+    const primary = replacements.get('DF_WEB_URL');
+    const legacy = replacements.get('DF3_WEB_URL');
+    if (primary !== legacy) throw new Error('df_web_url_conflict');
+    webUrl = primary;
+  } else if (hasPrimary) {
+    webUrl = replacements.get('DF_WEB_URL');
+  } else if (hasLegacy) {
+    webUrl = replacements.get('DF3_WEB_URL');
+  } else {
+    webUrl = resolveDefaultDfWebUrl(env);
   }
+  replacements.set('DF_WEB_URL', webUrl);
+  replacements.set('DF3_WEB_URL', webUrl);
   return replacements;
 }
 
@@ -658,6 +697,7 @@ function parseCli(argv) {
       files: { type: 'string' },
       'app-dir': { type: 'string' },
       'vars-file': { type: 'string' },
+      'df-web-url': { type: 'string' },
       'df3-web-url': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       apply: { type: 'boolean', default: false },
@@ -670,7 +710,7 @@ function parseCli(argv) {
 }
 
 const USAGE = `usage: node deploy-herdr.mjs --repo-root DIR --target-dir DIR \\
-  --sha COMMIT (--files a.mjs,b.sh|--app-dir ops/herdr/app [--vars-file vars.json] [--df3-web-url URL]) \\
+  --sha COMMIT (--files a.mjs,b.sh|--app-dir ops/herdr/app [--vars-file vars.json] [--df-web-url URL]) \\
   [--dry-run|--apply]
 
 Options:
@@ -681,8 +721,10 @@ Options:
   --app-dir DIR      Herdr app source directory, normally relative to repo root
   --vars-file JSON   Trusted JSON object for app placeholders; bare NAME and
                      full __DF_NAME__ keys are accepted
-  --df3-web-url URL  Optional HTTPS URL for __DF_DF3_WEB_URL__ (falls back to
-                     DF3_WEB_URL / DF3_PUBLIC_ORIGIN env or empty string)
+  --df-web-url URL   Optional HTTPS URL for web UI links (falls back to
+                     DF_WEB_URL / DF_PUBLIC_ORIGIN env, with 1-release compat
+                     fallback to DF3_WEB_URL / DF3_PUBLIC_ORIGIN, or empty)
+  --df3-web-url URL  1-release compatibility alias for --df-web-url
   --dry-run          Print planned actions without writing (default)
   --apply            Actually copy files, backups and manifest
   --skip-git-verify  Skip the git HEAD provenance check on --sha
@@ -710,14 +752,18 @@ export async function main(argv, { out = process.stdout, err = process.stderr, e
     err.write(USAGE);
     return 2;
   }
-  for (const name of ['repo-root', 'target-dir', 'sha', 'files', 'app-dir', 'vars-file', 'df3-web-url']) {
-    if (values[name] === '') {
+  for (const name of ['repo-root', 'target-dir', 'sha', 'files', 'app-dir', 'vars-file', 'df-web-url', 'df3-web-url']) {
+    if (values[name] === '' || ((name === 'df-web-url' || name === 'df3-web-url') && typeof values[name] === 'string' && values[name].trim() === '')) {
       err.write(`--${name} must not be empty\n`);
       return 2;
     }
   }
   if (!hasAppDir && values['vars-file'] !== undefined) {
     err.write('--vars-file requires --app-dir\n');
+    return 2;
+  }
+  if (!hasAppDir && values['df-web-url'] !== undefined) {
+    err.write('--df-web-url requires --app-dir\n');
     return 2;
   }
   if (!hasAppDir && values['df3-web-url'] !== undefined) {
@@ -754,10 +800,14 @@ export async function main(argv, { out = process.stdout, err = process.stderr, e
         }
         vars = parsed;
       }
-      if (values['df3-web-url'] !== undefined) {
+      const cliWebUrl = resolveCliWebUrl(values);
+      if (cliWebUrl !== undefined) {
         const cleaned = { ...vars };
+        delete cleaned.DF_WEB_URL;
+        delete cleaned.__DF_DF_WEB_URL__;
+        delete cleaned.DF3_WEB_URL;
         delete cleaned.__DF_DF3_WEB_URL__;
-        cleaned.DF3_WEB_URL = validateDf3WebUrl(values['df3-web-url']);
+        cleaned.DF_WEB_URL = cliWebUrl;
         vars = cleaned;
       }
       plan = await planAppDeploy({
